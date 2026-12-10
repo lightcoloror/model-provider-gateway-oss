@@ -17,8 +17,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-execution = ["litellm>=1.81.7,<2"]
-proxy = ["litellm[proxy]>=1.81.7,<2"]
+execution = ["litellm>=1.113.0,<2"]
+proxy = ["litellm[proxy]>=1.113.0,<2"]
 ui = [
   "fastapi>=0.115,<1",
   "uvicorn>=0.34,<1",
