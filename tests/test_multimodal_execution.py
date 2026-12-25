@@ -38,8 +38,11 @@ class MemorySecrets:
     [
         ("text", "openai", "openai-gpt-5-6-luna", "text"),
         ("vision", "openai", "openai-gpt-5-6-luna", "image"),
+        ("text", "anthropic", "anthropic-claude-sonnet-5", "text"),
+        ("vision", "anthropic", "anthropic-claude-sonnet-5", "image"),
         ("ocr", "mistral", "mistral-ocr-4-0", "image"),
         ("asr", "siliconflow", "siliconflow-sensevoice-small", "audio"),
+        ("asr", "assemblyai", "assemblyai-universal-2", "audio"),
         ("tts", "openai", "openai-gpt-4o-mini-tts", "text"),
         ("embedding", "siliconflow", "siliconflow-bge-m3", "text"),
         ("image_gen", "openai", "openai-gpt-image-1", "text"),
@@ -302,3 +305,146 @@ def test_sensitive_online_execution_requires_override_and_authorization(tmp_path
     assert ok["ok"] is True
     assert ok["status"] == "completed"
     assert ok["metadata"]["cloud_override_used"] is True
+
+
+def test_native_protocol_edge_cases_and_async_errors(tmp_path: Path) -> None:
+    # 1. OpenAI Responses API fallback when top-level output_text is omitted.
+    oa_dir = tmp_path / "openai"
+    oa_dir.mkdir()
+    r_oa = CapabilityRoutingStore(oa_dir)
+    p_oa = UniversalProfileStore(oa_dir)
+    s_oa = MemorySecrets()
+    UniversalOnboardingService(p_oa, s_oa).onboard_provider(
+        "openai", preset_id="openai-gpt-5-6-luna", api_key="synthetic-oa-secret"
+    )
+    r_oa.bind_slot(
+        "text",
+        mode="online_api",
+        provider_id="openai",
+        preset_id="openai-gpt-5-6-luna",
+        max_cost_usd_per_call=1.0,
+        daily_budget_usd=5.0,
+    )
+    with mock_server(responses_omit_output_text=True) as base_url:
+        res_oa = execute_capability_via_router(
+            capability="text",
+            consumer_id="content_studio",
+            task="responses_fallback",
+            instruction="hello",
+            output_dir=oa_dir / "out",
+            routing_store=r_oa,
+            profile_store=p_oa,
+            secret_store=s_oa,
+            authorized=True,
+            max_cost_usd=0.2,
+            transport=MultimodalHttpTransport.loopback_stub(base_url),
+        )
+    assert res_oa["ok"] is True
+    assert res_oa["output_text"] == "mock-responses-ok"
+    assert res_oa["usage"] == {
+        "status": "reported",
+        "prompt_tokens": 4,
+        "completion_tokens": 2,
+        "total_tokens": 6,
+    }
+    assert "synthetic-oa-secret" not in json.dumps(res_oa)
+
+    # 2. Anthropic Messages API usage normalization (input_tokens + output_tokens -> total_tokens).
+    an_dir = tmp_path / "anthropic"
+    an_dir.mkdir()
+    r_an = CapabilityRoutingStore(an_dir)
+    p_an = UniversalProfileStore(an_dir)
+    s_an = MemorySecrets()
+    UniversalOnboardingService(p_an, s_an).onboard_provider(
+        "anthropic", preset_id="anthropic-claude-sonnet-5", api_key="synthetic-an-secret"
+    )
+    r_an.bind_slot(
+        "text",
+        mode="online_api",
+        provider_id="anthropic",
+        preset_id="anthropic-claude-sonnet-5",
+        max_cost_usd_per_call=1.0,
+        daily_budget_usd=5.0,
+    )
+    with mock_server() as base_url:
+        res_an = execute_capability_via_router(
+            capability="text",
+            consumer_id="content_studio",
+            task="anthropic_messages",
+            instruction="hello",
+            output_dir=an_dir / "out",
+            routing_store=r_an,
+            profile_store=p_an,
+            secret_store=s_an,
+            authorized=True,
+            max_cost_usd=0.2,
+            transport=MultimodalHttpTransport.loopback_stub(base_url),
+        )
+    assert res_an["ok"] is True
+    assert res_an["output_text"] == "mock-anthropic-ok"
+    assert res_an["usage"] == {
+        "status": "reported",
+        "prompt_tokens": 3,
+        "completion_tokens": 2,
+        "total_tokens": 5,
+    }
+    assert "synthetic-an-secret" not in json.dumps(res_an)
+
+    # 3. AssemblyAI 3-step async success poll count and error fail-closed without retry.
+    aa_dir = tmp_path / "assemblyai"
+    aa_dir.mkdir()
+    wav = aa_dir / "in.wav"
+    wav.write_bytes(_minimal_wav_bytes())
+    r_aa = CapabilityRoutingStore(aa_dir)
+    p_aa = UniversalProfileStore(aa_dir)
+    s_aa = MemorySecrets()
+    UniversalOnboardingService(p_aa, s_aa).onboard_provider(
+        "assemblyai", preset_id="assemblyai-universal-2", api_key="synthetic-aa-secret"
+    )
+    r_aa.bind_slot(
+        "asr",
+        mode="online_api",
+        provider_id="assemblyai",
+        preset_id="assemblyai-universal-2",
+        max_cost_usd_per_call=1.0,
+        daily_budget_usd=5.0,
+    )
+    with mock_server() as base_url:
+        ok_aa = execute_capability_via_router(
+            capability="asr",
+            consumer_id="vkp",
+            task="assemblyai_ok",
+            instruction="",
+            artifacts=[wav],
+            output_dir=aa_dir / "out_ok",
+            routing_store=r_aa,
+            profile_store=p_aa,
+            secret_store=s_aa,
+            authorized=True,
+            max_cost_usd=0.2,
+            transport=MultimodalHttpTransport.loopback_stub(base_url),
+        )
+    assert ok_aa["ok"] is True
+    assert ok_aa["output_text"] == "mock assemblyai transcript"
+    assert ok_aa["metadata"]["poll_attempts"] == 2
+    assert "synthetic-aa-secret" not in json.dumps(ok_aa)
+
+    with mock_server(assemblyai_error=True) as base_url:
+        err_aa = execute_capability_via_router(
+            capability="asr",
+            consumer_id="vkp",
+            task="assemblyai_err",
+            instruction="",
+            artifacts=[wav],
+            output_dir=aa_dir / "out_err",
+            routing_store=r_aa,
+            profile_store=p_aa,
+            secret_store=s_aa,
+            authorized=True,
+            max_cost_usd=0.2,
+            transport=MultimodalHttpTransport.loopback_stub(base_url),
+        )
+    assert err_aa["ok"] is False
+    assert err_aa["status"] == "failed"
+    assert err_aa["redacted_audit"]["automatic_retry_used"] is False
+    assert "synthetic-aa-secret" not in json.dumps(err_aa)

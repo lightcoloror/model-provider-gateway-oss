@@ -35,6 +35,7 @@ UNIVERSAL_PROTOCOLS = (
     "chat_completions",
     "messages",
     "audio_transcriptions",
+    "assemblyai_async",
     "audio_speech",
     "ocr",
     "embeddings",
@@ -43,10 +44,11 @@ UNIVERSAL_PROTOCOLS = (
 )
 AUTH_REF_V2 = re.compile(r"^(env|keyring|dpapi|file):[A-Za-z0-9_.:/\\-]+$")
 _DEFAULT_ENDPOINT_BY_PROTOCOL = {
-    "responses": "/chat/completions",
+    "responses": "/responses",
     "chat_completions": "/chat/completions",
-    "messages": "/chat/completions",
+    "messages": "/v1/messages",
     "audio_transcriptions": "/audio/transcriptions",
+    "assemblyai_async": "/transcript",
     "audio_speech": "/audio/speech",
     "ocr": "/ocr",
     "embeddings": "/embeddings",
@@ -359,13 +361,13 @@ def _build_universal_providers() -> dict[str, dict[str, Any]]:
         "base_url": "https://api.assemblyai.com/v2",
         "destination": "api.assemblyai.com",
         "auth_env": "ASSEMBLYAI_API_KEY",
-        "protocols": ["audio_transcriptions"],
+        "protocols": ["assemblyai_async"],
         "models": [
             _preset(
                 "assemblyai-universal-2",
                 "universal-2",
                 ("asr",),
-                protocol="audio_transcriptions",
+                protocol="assemblyai_async",
                 endpoint_path="/transcript",
                 evidence="AssemblyAI Universal-2 ASR single-key preset",
             ),

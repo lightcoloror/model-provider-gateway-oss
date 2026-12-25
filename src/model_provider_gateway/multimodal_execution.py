@@ -88,12 +88,47 @@ def _usage_from_payload(payload: Any) -> dict[str, Any]:
     usage = payload.get("usage")
     if not isinstance(usage, dict):
         return {"status": "unknown", "prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+    prompt_tokens = usage.get("prompt_tokens")
+    if prompt_tokens is None:
+        prompt_tokens = usage.get("input_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    if completion_tokens is None:
+        completion_tokens = usage.get("output_tokens")
+    total_tokens = usage.get("total_tokens")
+    if total_tokens is None and isinstance(prompt_tokens, int) and isinstance(completion_tokens, int):
+        total_tokens = prompt_tokens + completion_tokens
     return {
         "status": "reported",
-        "prompt_tokens": usage.get("prompt_tokens"),
-        "completion_tokens": usage.get("completion_tokens"),
-        "total_tokens": usage.get("total_tokens"),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
     }
+
+
+def _extract_responses_text(payload: dict[str, Any]) -> str:
+    output_text = payload.get("output_text")
+    if isinstance(output_text, str) and output_text:
+        return output_text
+    output_items = payload.get("output")
+    if isinstance(output_items, list):
+        parts: list[str] = []
+        for item in output_items:
+            if not isinstance(item, dict):
+                continue
+            for block in item.get("content") or []:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") in {"output_text", "text"}
+                    and isinstance(block.get("text"), str)
+                ):
+                    parts.append(block["text"])
+        if parts:
+            return "\n".join(parts)
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
+        content = choices[0]["message"]["content"]
+        return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    return ""
 
 
 def _normalize_error(exc: Exception) -> tuple[str, bool, str]:
@@ -143,6 +178,8 @@ class MultimodalHttpTransport:
     _base_url_override: str | None = None
     _synthetic_key: str | None = field(default=None, repr=False)
     mode: str = "provider"
+    poll_interval_seconds: float = 1.0
+    max_poll_attempts: int = 120
 
     @classmethod
     def loopback_stub(cls, base_url: str) -> MultimodalHttpTransport:
@@ -153,18 +190,31 @@ class MultimodalHttpTransport:
             _base_url_override=f"{base_url.rstrip('/')}/v1",
             _synthetic_key="synthetic-loopback-only",
             mode="loopback_stub",
+            poll_interval_seconds=0.01,
+            max_poll_attempts=20,
         )
 
-    def _build_url(self, profile: dict[str, Any]) -> str:
+    def _build_url(self, profile: dict[str, Any], path_override: str | None = None) -> str:
         base = (self._base_url_override or str(profile["base_url"])).rstrip("/")
-        path = str(profile["endpoint_path"])
+        path = str(path_override if path_override is not None else profile["endpoint_path"])
         if not path.startswith("/"):
             path = f"/{path}"
+        if self._base_url_override and base.endswith("/v1") and path.startswith("/v1/"):
+            path = path[3:]
         return f"{base}{path}"
 
-    def _headers(self, profile: dict[str, Any], secret: str, content_type: str) -> dict[str, str]:
-        headers = {"Content-Type": content_type}
-        if profile["protocol"] == "gemini_image" and self.mode == "provider":
+    def _headers(self, profile: dict[str, Any], secret: str, content_type: str | None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if content_type:
+            headers["Content-Type"] = content_type
+        protocol = str(profile["protocol"])
+        if protocol == "messages":
+            options = dict(profile.get("provider_options") or {})
+            headers["x-api-key"] = secret
+            headers["anthropic-version"] = str(options.get("anthropic_version") or "2023-06-01")
+        elif protocol == "assemblyai_async":
+            headers["Authorization"] = secret
+        elif protocol == "gemini_image" and self.mode == "provider":
             headers["x-goog-api-key"] = secret
         else:
             headers["Authorization"] = f"Bearer {secret}"
@@ -172,6 +222,13 @@ class MultimodalHttpTransport:
 
     def _post_raw(self, url: str, data: bytes, headers: dict[str, str], timeout: int) -> tuple[bytes, str]:
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            resp_bytes = response.read()
+            resp_ct = str(response.headers.get("Content-Type") or "")
+            return resp_bytes, resp_ct
+
+    def _get_raw(self, url: str, headers: dict[str, str], timeout: int) -> tuple[bytes, str]:
+        request = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(request, timeout=timeout) as response:
             resp_bytes = response.read()
             resp_ct = str(response.headers.get("Content-Type") or "")
@@ -195,7 +252,7 @@ class MultimodalHttpTransport:
         active_secret = self._synthetic_key if self._base_url_override else secret
         url = self._build_url(profile)
 
-        if protocol in {"chat_completions", "responses", "messages"}:
+        if protocol == "chat_completions":
             if capability in {"vision", "ocr"} and artifacts:
                 content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
                 for art in artifacts:
@@ -223,6 +280,78 @@ class MultimodalHttpTransport:
                 "usage": _usage_from_payload(payload),
                 "estimated_cost_usd": None,
                 "metadata": {"finish_reason": payload["choices"][0].get("finish_reason")},
+            }
+
+        if protocol == "responses":
+            if capability in {"vision", "ocr"} and artifacts:
+                resp_content: list[dict[str, Any]] = [{"type": "input_text", "text": instruction}]
+                for art in artifacts:
+                    mime = sniff_multimodal_mime(art)
+                    encoded = base64.b64encode(art.read_bytes()).decode("ascii")
+                    resp_content.append(
+                        {"type": "input_image", "image_url": f"data:{mime};base64,{encoded}"}
+                    )
+                input_payload: Any = [{"role": "user", "content": resp_content}]
+            else:
+                sections = [instruction]
+                for art in artifacts:
+                    sections.append(art.read_text(encoding="utf-8-sig"))
+                input_payload = "\n\n".join(sections)
+            body = {"model": model, "input": input_payload}
+            raw, _ = self._post_raw(
+                url,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            payload = json.loads(raw)
+            return {
+                "output_text": _extract_responses_text(payload),
+                "output_artifacts": [],
+                "usage": _usage_from_payload(payload),
+                "estimated_cost_usd": None,
+                "metadata": {"response_id": payload.get("id"), "status": payload.get("status")},
+            }
+
+        if protocol == "messages":
+            max_tokens = int(options.get("max_tokens") or 1024)
+            if capability in {"vision", "ocr"} and artifacts:
+                msg_content: list[dict[str, Any]] = []
+                for art in artifacts:
+                    mime = sniff_multimodal_mime(art)
+                    encoded = base64.b64encode(art.read_bytes()).decode("ascii")
+                    msg_content.append(
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": mime, "data": encoded},
+                        }
+                    )
+                msg_content.append({"type": "text", "text": instruction})
+                messages = [{"role": "user", "content": msg_content}]
+            else:
+                sections = [instruction]
+                for art in artifacts:
+                    sections.append(art.read_text(encoding="utf-8-sig"))
+                messages = [{"role": "user", "content": "\n\n".join(sections)}]
+            body = {"model": model, "max_tokens": max_tokens, "messages": messages}
+            raw, _ = self._post_raw(
+                url,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            payload = json.loads(raw)
+            text_parts = [
+                block["text"]
+                for block in (payload.get("content") or [])
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+            ]
+            return {
+                "output_text": "\n".join(text_parts),
+                "output_artifacts": [],
+                "usage": _usage_from_payload(payload),
+                "estimated_cost_usd": None,
+                "metadata": {"stop_reason": payload.get("stop_reason"), "message_id": payload.get("id")},
             }
 
         if protocol == "ocr":
@@ -275,6 +404,71 @@ class MultimodalHttpTransport:
                 "estimated_cost_usd": None,
                 "metadata": {},
             }
+
+        if protocol == "assemblyai_async":
+            if not artifacts:
+                raise ValueError("asr execution requires an audio artifact")
+            art = artifacts[0]
+            sniff_multimodal_mime(art)
+            upload_url_endpoint = self._build_url(profile, "/upload")
+            up_raw, _ = self._post_raw(
+                upload_url_endpoint,
+                art.read_bytes(),
+                self._headers(profile, active_secret or "", "application/octet-stream"),
+                timeout,
+            )
+            up_payload = json.loads(up_raw)
+            upload_url = str(up_payload.get("upload_url") or "")
+            if not upload_url:
+                raise ValueError("assemblyai upload response missing upload_url")
+
+            job_body: dict[str, Any] = {"audio_url": upload_url, "speech_models": [model]}
+            if options.get("language_code") is not None:
+                job_body["language_code"] = str(options["language_code"])
+            if options.get("speaker_labels") is not None:
+                job_body["speaker_labels"] = bool(options["speaker_labels"])
+
+            tx_raw, _ = self._post_raw(
+                url,
+                json.dumps(job_body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            tx_payload = json.loads(tx_raw)
+            transcript_id = str(tx_payload.get("id") or "")
+            if not transcript_id:
+                raise ValueError("assemblyai submit response missing transcript id")
+
+            poll_path = f"{str(profile['endpoint_path']).rstrip('/')}/{transcript_id}"
+            poll_endpoint = self._build_url(profile, poll_path)
+            poll_headers = self._headers(profile, active_secret or "", None)
+            deadline = time.monotonic() + timeout
+            for attempt in range(1, max(1, int(self.max_poll_attempts)) + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("assemblyai transcription polling timed out")
+                p_raw, _ = self._get_raw(poll_endpoint, poll_headers, max(1, int(remaining)))
+                p_data = json.loads(p_raw)
+                state = str(p_data.get("status") or "").lower()
+                if state == "completed":
+                    return {
+                        "output_text": str(p_data.get("text") or "").strip(),
+                        "output_artifacts": [],
+                        "usage": _usage_from_payload(p_data),
+                        "estimated_cost_usd": None,
+                        "metadata": {
+                            "transcript_id": transcript_id,
+                            "audio_duration": p_data.get("audio_duration"),
+                            "poll_attempts": attempt,
+                        },
+                    }
+                if state == "error":
+                    raise ValueError(f"assemblyai transcription error: {p_data.get('error') or 'unknown'}")
+                if attempt < max(1, int(self.max_poll_attempts)) and self.poll_interval_seconds > 0:
+                    sleep_for = min(float(self.poll_interval_seconds), max(0.0, deadline - time.monotonic()))
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+            raise TimeoutError("assemblyai transcription polling timed out")
 
         if protocol == "audio_speech":
             voice = str(options.get("voice") or "alloy")

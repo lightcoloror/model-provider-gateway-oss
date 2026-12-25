@@ -53,6 +53,44 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._json(200, {"ok": True, "status": "ready"})
             return
+        if self.path.startswith("/v1/transcript/"):
+            server_status = int(getattr(self.server, "response_status", 200))
+            if server_status == 429:
+                self._json(429, {"error": {"type": "rate_limit", "message": "synthetic 429"}})
+                return
+            if server_status >= 500:
+                self._json(server_status, {"error": {"type": "server_error", "message": "synthetic 5xx"}})
+                return
+            if 400 <= server_status < 500:
+                self._json(server_status, {"error": {"type": "client_error", "message": "synthetic 4xx"}})
+                return
+            auth = self.headers.get("Authorization") or ""
+            if not auth or auth.startswith("Bearer "):
+                self._json(401, {"error": {"type": "auth_error", "message": "raw Authorization header required"}})
+                return
+            tid = self.path.removeprefix("/v1/transcript/")
+            jobs: dict[str, dict[str, int]] = getattr(self.server, "assemblyai_jobs", {})
+            job = jobs.get(tid)
+            if job is None:
+                self._json(404, {"error": {"type": "not_found"}})
+                return
+            job["polls"] += 1
+            if job["polls"] == 1:
+                self._json(200, {"id": tid, "status": "processing"})
+                return
+            if getattr(self.server, "assemblyai_error", False):
+                self._json(200, {"id": tid, "status": "error", "error": "synthetic assemblyai error"})
+                return
+            self._json(
+                200,
+                {
+                    "id": tid,
+                    "status": "completed",
+                    "text": "mock assemblyai transcript",
+                    "audio_duration": 1.2,
+                },
+            )
+            return
         self._json(404, {"error": {"type": "not_found"}})
 
     def do_POST(self) -> None:
@@ -112,7 +150,103 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             )
             return
-        if self.path in {"/v1/audio/transcriptions", "/v1/transcript"}:
+        if self.path == "/v1/responses":
+            auth = self.headers.get("Authorization") or ""
+            if not auth.startswith("Bearer "):
+                self._json(401, {"error": {"type": "auth_error", "message": "Bearer token required"}})
+                return
+            if "input" not in body:
+                self._json(400, {"error": {"type": "invalid_request", "message": "input is required"}})
+                return
+            raw_input = body.get("input")
+            is_vision = isinstance(raw_input, list) and any(
+                isinstance(block, dict) and block.get("type") == "input_image"
+                for msg in raw_input
+                if isinstance(msg, dict) and isinstance(msg.get("content"), list)
+                for block in msg["content"]
+            )
+            text = "mock-vision-ok" if is_vision else "mock-responses-ok"
+            resp_payload: dict[str, Any] = {
+                "id": "resp_mock_1",
+                "object": "response",
+                "status": "completed",
+                "model": body.get("model", "mock-model"),
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}],
+                    }
+                ],
+                "usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+            }
+            if not getattr(self.server, "responses_omit_output_text", False):
+                resp_payload["output_text"] = text
+            self._json(200, resp_payload)
+            return
+        if self.path == "/v1/messages":
+            if (
+                not self.headers.get("x-api-key")
+                or not self.headers.get("anthropic-version")
+                or self.headers.get("Authorization")
+            ):
+                self._json(
+                    401,
+                    {
+                        "error": {
+                            "type": "auth_error",
+                            "message": "x-api-key and anthropic-version required without Authorization",
+                        }
+                    },
+                )
+                return
+            max_tokens = body.get("max_tokens")
+            if not isinstance(max_tokens, int) or max_tokens <= 0:
+                self._json(400, {"error": {"type": "invalid_request", "message": "positive max_tokens required"}})
+                return
+            messages = body.get("messages") or []
+            user_content = messages[0].get("content") if messages else ""
+            is_vision = isinstance(user_content, list) and any(
+                isinstance(item, dict) and item.get("type") == "image" for item in user_content
+            )
+            text = "mock-vision-ok" if is_vision else "mock-anthropic-ok"
+            self._json(
+                200,
+                {
+                    "id": "msg_mock_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": body.get("model", "mock-model"),
+                    "content": [{"type": "text", "text": text}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 3, "output_tokens": 2},
+                },
+            )
+            return
+        if self.path == "/v1/upload":
+            auth = self.headers.get("Authorization") or ""
+            if not auth or auth.startswith("Bearer "):
+                self._json(401, {"error": {"type": "auth_error", "message": "raw Authorization header required"}})
+                return
+            if not raw:
+                self._json(400, {"error": {"type": "invalid_request", "message": "empty upload body"}})
+                return
+            self._json(200, {"upload_url": f"http://127.0.0.1:{self.server.server_port}/v1/uploaded/mock-audio-1"})
+            return
+        if self.path == "/v1/transcript":
+            auth = self.headers.get("Authorization") or ""
+            if not auth or auth.startswith("Bearer "):
+                self._json(401, {"error": {"type": "auth_error", "message": "raw Authorization header required"}})
+                return
+            if not body.get("audio_url"):
+                self._json(400, {"error": {"type": "invalid_request", "message": "audio_url is required"}})
+                return
+            jobs = getattr(self.server, "assemblyai_jobs", {})
+            jobs["mock-aai-1"] = {"polls": 0}
+            self.server.assemblyai_jobs = jobs  # type: ignore[attr-defined]
+            self._json(200, {"id": "mock-aai-1", "status": "queued"})
+            return
+        if self.path == "/v1/audio/transcriptions":
             self._json(200, {"text": "mock transcript", "model": body.get("model", "mock-asr")})
             return
         if self.path == "/v1/ocr":
@@ -178,10 +312,19 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def mock_server(*, status: int = 200, delay_seconds: float = 0.0) -> Iterator[str]:
+def mock_server(
+    *,
+    status: int = 200,
+    delay_seconds: float = 0.0,
+    assemblyai_error: bool = False,
+    responses_omit_output_text: bool = False,
+) -> Iterator[str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.response_status = status  # type: ignore[attr-defined]
     server.response_delay_seconds = delay_seconds  # type: ignore[attr-defined]
+    server.assemblyai_jobs = {}  # type: ignore[attr-defined]
+    server.assemblyai_error = assemblyai_error  # type: ignore[attr-defined]
+    server.responses_omit_output_text = responses_omit_output_text  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

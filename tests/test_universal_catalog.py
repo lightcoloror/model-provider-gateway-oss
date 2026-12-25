@@ -40,6 +40,14 @@ def test_universal_catalog_counts_and_unique_presets() -> None:
     assemblyai = universal_catalog_show("assemblyai")
     assert assemblyai["auth_env"] == "ASSEMBLYAI_API_KEY"
     assert assemblyai["capability_status"]["asr"] == "reviewed"
+    assert assemblyai["models"][0]["protocol"] == "assemblyai_async"
+    assert assemblyai["models"][0]["endpoint_path"] == "/transcript"
+
+    openai_entry = universal_catalog_show("openai")
+    assert openai_entry["models"][0]["endpoint_path"] == "/responses"
+
+    anthropic_entry = universal_catalog_show("anthropic")
+    assert anthropic_entry["models"][0]["endpoint_path"] == "/v1/messages"
 
     preset_ids: list[str] = []
     for row in rows:

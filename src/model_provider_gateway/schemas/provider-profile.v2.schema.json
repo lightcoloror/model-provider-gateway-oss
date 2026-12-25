@@ -39,6 +39,7 @@
         "chat_completions",
         "messages",
         "audio_transcriptions",
+        "assemblyai_async",
         "audio_speech",
         "ocr",
         "embeddings",

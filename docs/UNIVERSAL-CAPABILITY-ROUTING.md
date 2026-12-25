@@ -35,6 +35,7 @@
 - **隐私默认本地、支持显式 opt-in 走云端**：`privacy_tier="sensitive"` 默认 fail-closed 走本地（`privacy_requires_local`）；如需显式放行至云端（`host_agent` 或 `online_api`），须传入 `allow_cloud_override=True`（CLI：`--allow-cloud-override`），且 `online_api` 仍须配合 `authorized=True` 与正数 `max_cost_usd` 上限。`--strict-local` 始终强制本地，即使同时传入 `--allow-cloud-override` 亦保持本地。
 - **无明文 CLI 密钥参数**：`router onboard` 仅从 `--api-key-env` 或 stdin 读取密钥，拒绝明文参数。
 - **零重试、零静默切换**：HTTP 调用超时/429/5xx 统一归一化并脱敏，不自动重试、不偷偷换商。
+- **原生线上协议适配**：已对齐 OpenAI Responses（`/responses`、`input_text`/`input_image`、`output_text` 与 `output[].content[].text` 回退）、Anthropic Messages（`/v1/messages`、`x-api-key` + `anthropic-version`、无 `Authorization`）以及 AssemblyAI 3 步异步转写（`/upload` → `/transcript` → 轮询，裸 `Authorization` 无 `Bearer`）。
 
 ## CLI 常用命令
 
