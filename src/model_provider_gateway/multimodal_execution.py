@@ -1,0 +1,759 @@
+"""Unified 7-capability multimodal executor routed through `capability_router`.
+
+Supports:
+  - `host_agent` -> emits RC=11 pause-and-submit handoff packet (`host_handoff`).
+  - `local` -> returns explicit `delegate_local` target without silently running weights.
+  - `online_api` -> executes through reviewed protocols with zero retries, zero silent
+    fallback, explicit authorization gate, atomic ledger reservation, and secret redaction.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import jsonschema
+
+from .audit import assert_secretless
+from .canonical import sha256_file, sha256_json
+from .capability_router import (
+    EXIT_AWAITING_HOST_AGENT,
+    CapabilityRoutingStore,
+    resolve_capability_route,
+)
+from .host_handoff import prepare_host_handoff, sniff_multimodal_mime
+from .ledger import ReservationError, finalize_execution, reserve_execution
+from .secrets import SecretStore, resolve_secret_ref
+from .universal_catalog import UNIVERSAL_CAPABILITIES, UniversalProfileStore
+
+CAPABILITY_RESULT_SCHEMA_V2 = "model_provider_gateway.capability_execution_result.v2"
+
+
+def _schema(name: str) -> dict[str, Any]:
+    package = resources.files("model_provider_gateway.schemas")
+    return json.loads(package.joinpath(name).read_text(encoding="utf-8"))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f"{path.stem}-", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    temp = Path(temp_name)
+    try:
+        temp.write_bytes(data)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _encode_multipart(
+    fields: dict[str, str],
+    files: dict[str, tuple[str, bytes, str]],
+) -> tuple[bytes, str]:
+    boundary = f"----MpgMultipart{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, value in fields.items():
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+        )
+    for field_name, (filename, content, content_type) in files.items():
+        chunks.append(
+            (
+                f'--{boundary}\r\n'
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode()
+        )
+        chunks.append(content)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _usage_from_payload(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {"status": "unknown", "prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return {"status": "unknown", "prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+    return {
+        "status": "reported",
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "total_tokens": usage.get("total_tokens"),
+    }
+
+
+def _normalize_error(exc: Exception) -> tuple[str, bool, str]:
+    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    name = exc.__class__.__name__.lower()
+    if "timeout" in name or status == 408:
+        return "timeout", True, "provider request timed out"
+    if status == 429:
+        return "rate_limited", True, "provider rate limit"
+    if isinstance(status, int) and status >= 500:
+        return "provider_server_error", True, "provider server error"
+    if isinstance(status, int) and status >= 400:
+        return "provider_client_error", False, "provider rejected the request"
+    return "transport_error", False, "provider transport failed"
+
+
+def _resolve_universal_secret(auth_ref: str, secret_store: SecretStore | None) -> str | None:
+    kind, sep, name = auth_ref.partition(":")
+    if not sep or not name:
+        return None
+    if kind == "keyring" and secret_store is not None:
+        try:
+            return secret_store.get(name)
+        except (RuntimeError, ValueError):
+            return None
+    if kind == "file":
+        path = Path(name)
+        if not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8-sig").strip()
+    return resolve_secret_ref(auth_ref)
+
+
+def _artifact_record(path: Path) -> dict[str, Any]:
+    return {
+        "path": str(path.resolve()),
+        "sha256": sha256_file(path),
+        "bytes": path.stat().st_size,
+        "mime_type": sniff_multimodal_mime(path),
+    }
+
+
+@dataclass
+class MultimodalHttpTransport:
+    """Zero-retry, direct-protocol HTTP transport for all 7 capabilities."""
+
+    _base_url_override: str | None = None
+    _synthetic_key: str | None = field(default=None, repr=False)
+    mode: str = "provider"
+
+    @classmethod
+    def loopback_stub(cls, base_url: str) -> MultimodalHttpTransport:
+        parsed = urlparse(base_url)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
+            raise ValueError("loopback stub requires a loopback HTTP endpoint")
+        return cls(
+            _base_url_override=f"{base_url.rstrip('/')}/v1",
+            _synthetic_key="synthetic-loopback-only",
+            mode="loopback_stub",
+        )
+
+    def _build_url(self, profile: dict[str, Any]) -> str:
+        base = (self._base_url_override or str(profile["base_url"])).rstrip("/")
+        path = str(profile["endpoint_path"])
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return f"{base}{path}"
+
+    def _headers(self, profile: dict[str, Any], secret: str, content_type: str) -> dict[str, str]:
+        headers = {"Content-Type": content_type}
+        if profile["protocol"] == "gemini_image" and self.mode == "provider":
+            headers["x-goog-api-key"] = secret
+        else:
+            headers["Authorization"] = f"Bearer {secret}"
+        return headers
+
+    def _post_raw(self, url: str, data: bytes, headers: dict[str, str], timeout: int) -> tuple[bytes, str]:
+        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            resp_bytes = response.read()
+            resp_ct = str(response.headers.get("Content-Type") or "")
+            return resp_bytes, resp_ct
+
+    def execute(
+        self,
+        *,
+        profile: dict[str, Any],
+        capability: str,
+        instruction: str,
+        artifacts: list[Path],
+        output_dir: Path,
+        request_id: str,
+        secret: str,
+    ) -> dict[str, Any]:
+        protocol = str(profile["protocol"])
+        timeout = int(profile["timeout_seconds"])
+        model = str(profile["model"] or profile["deployment"])
+        options = dict(profile.get("provider_options") or {})
+        active_secret = self._synthetic_key if self._base_url_override else secret
+        url = self._build_url(profile)
+
+        if protocol in {"chat_completions", "responses", "messages"}:
+            if capability in {"vision", "ocr"} and artifacts:
+                content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
+                for art in artifacts:
+                    mime = sniff_multimodal_mime(art)
+                    encoded = base64.b64encode(art.read_bytes()).decode("ascii")
+                    content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+                messages: list[dict[str, Any]] = [{"role": "user", "content": content}]
+            else:
+                sections = [instruction]
+                for art in artifacts:
+                    sections.append(art.read_text(encoding="utf-8-sig"))
+                messages = [{"role": "user", "content": "\n\n".join(sections)}]
+            body = {"model": model, "messages": messages, "stream": False}
+            raw, _ = self._post_raw(
+                url,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            payload = json.loads(raw)
+            text = payload["choices"][0]["message"]["content"]
+            return {
+                "output_text": text if isinstance(text, str) else json.dumps(text, ensure_ascii=False),
+                "output_artifacts": [],
+                "usage": _usage_from_payload(payload),
+                "estimated_cost_usd": None,
+                "metadata": {"finish_reason": payload["choices"][0].get("finish_reason")},
+            }
+
+        if protocol == "ocr":
+            if not artifacts:
+                raise ValueError("ocr execution requires at least one image or PDF artifact")
+            art = artifacts[0]
+            mime = sniff_multimodal_mime(art)
+            encoded = base64.b64encode(art.read_bytes()).decode("ascii")
+            body = {
+                "model": model,
+                "document": {"type": "document_url", "document_url": f"data:{mime};base64,{encoded}"},
+            }
+            raw, _ = self._post_raw(
+                url,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            payload = json.loads(raw)
+            pages = payload.get("pages") or []
+            markdown = "\n\n".join(str(p.get("markdown") or "") for p in pages if isinstance(p, dict)).strip()
+            return {
+                "output_text": markdown,
+                "output_artifacts": [],
+                "usage": _usage_from_payload(payload),
+                "estimated_cost_usd": None,
+                "metadata": {"page_count": len(pages)},
+            }
+
+        if protocol == "audio_transcriptions":
+            if not artifacts:
+                raise ValueError("asr execution requires an audio artifact")
+            art = artifacts[0]
+            mime = sniff_multimodal_mime(art)
+            fields = {"model": model}
+            if instruction:
+                fields["prompt"] = instruction
+            data, content_type = _encode_multipart(fields, {"file": (art.name, art.read_bytes(), mime)})
+            raw, _ = self._post_raw(
+                url,
+                data,
+                self._headers(profile, active_secret or "", content_type),
+                timeout,
+            )
+            payload = json.loads(raw)
+            return {
+                "output_text": str(payload.get("text") or ""),
+                "output_artifacts": [],
+                "usage": _usage_from_payload(payload),
+                "estimated_cost_usd": None,
+                "metadata": {},
+            }
+
+        if protocol == "audio_speech":
+            voice = str(options.get("voice") or "alloy")
+            resp_fmt = str(options.get("response_format") or "wav")
+            ext = ".mp3" if resp_fmt == "mp3" else ".wav"
+            body = {"model": model, "input": instruction, "voice": voice, "response_format": resp_fmt}
+            raw, _ = self._post_raw(
+                url,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            out_path = output_dir / f"{request_id}{ext}"
+            _atomic_write_bytes(out_path, raw)
+            return {
+                "output_text": None,
+                "output_artifacts": [_artifact_record(out_path)],
+                "usage": {"status": "unknown", "prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+                "estimated_cost_usd": None,
+                "metadata": {"voice": voice, "response_format": resp_fmt},
+            }
+
+        if protocol == "embeddings":
+            texts = [instruction] if not artifacts else [art.read_text(encoding="utf-8-sig") for art in artifacts]
+            body = {"model": model, "input": texts if len(texts) > 1 else texts[0]}
+            raw, _ = self._post_raw(
+                url,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            payload = json.loads(raw)
+            data_rows = payload.get("data") or []
+            vectors = [row.get("embedding") for row in data_rows if isinstance(row, dict)]
+            dim = len(vectors[0]) if vectors and isinstance(vectors[0], list) else 0
+            out_path = output_dir / f"{request_id}.embeddings.json"
+            _atomic_write_bytes(
+                out_path,
+                json.dumps({"model": model, "dimensions": dim, "vectors": vectors}, ensure_ascii=False).encode("utf-8"),
+            )
+            return {
+                "output_text": None,
+                "output_artifacts": [_artifact_record(out_path)],
+                "usage": _usage_from_payload(payload),
+                "estimated_cost_usd": None,
+                "metadata": {"vector_count": len(vectors), "dimensions": dim},
+            }
+
+        if protocol == "image_generations":
+            body = {"model": model, "prompt": instruction, "n": 1}
+            raw, _ = self._post_raw(
+                url,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            payload = json.loads(raw)
+            b64_data = str(payload["data"][0]["b64_json"])
+            out_path = output_dir / f"{request_id}.png"
+            _atomic_write_bytes(out_path, base64.b64decode(b64_data))
+            return {
+                "output_text": None,
+                "output_artifacts": [_artifact_record(out_path)],
+                "usage": _usage_from_payload(payload),
+                "estimated_cost_usd": None,
+                "metadata": {},
+            }
+
+        if protocol == "gemini_image":
+            parts: list[dict[str, Any]] = [{"text": instruction}]
+            for art in artifacts:
+                mime = sniff_multimodal_mime(art)
+                parts.append(
+                    {
+                        "inlineData": {
+                            "mimeType": mime,
+                            "data": base64.b64encode(art.read_bytes()).decode("ascii"),
+                        }
+                    }
+                )
+            body = {"contents": [{"role": "user", "parts": parts}]}
+            raw, _ = self._post_raw(
+                url,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                self._headers(profile, active_secret or "", "application/json"),
+                timeout,
+            )
+            payload = json.loads(raw)
+            inline_b64 = None
+            for cand in payload.get("candidates") or []:
+                for part in (cand.get("content") or {}).get("parts") or []:
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(inline, dict) and inline.get("data"):
+                        inline_b64 = str(inline["data"])
+                        break
+                if inline_b64:
+                    break
+            if not inline_b64:
+                raise ValueError("gemini_image response contained no inline image data")
+            out_path = output_dir / f"{request_id}.png"
+            _atomic_write_bytes(out_path, base64.b64decode(inline_b64))
+            return {
+                "output_text": None,
+                "output_artifacts": [_artifact_record(out_path)],
+                "usage": _usage_from_payload(payload),
+                "estimated_cost_usd": None,
+                "metadata": {},
+            }
+
+        raise ValueError(f"unsupported multimodal protocol: {protocol}")
+
+
+def _build_envelope(
+    *,
+    ok: bool,
+    status: str,
+    exit_code: int,
+    dispatch_target: str | None,
+    request_id: str | None,
+    consumer_id: str,
+    task: str,
+    capability: str,
+    provider_id: str | None = None,
+    preset_id: str | None = None,
+    model: str | None = None,
+    protocol: str | None = None,
+    latency_ms: int = 0,
+    usage: dict[str, Any] | None = None,
+    cost: dict[str, Any] | None = None,
+    error_class: str | None = None,
+    error_message: str | None = None,
+    retryable: bool = False,
+    output_text: str | None = None,
+    output_artifacts: list[dict[str, Any]] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "schema": CAPABILITY_RESULT_SCHEMA_V2,
+        "ok": ok,
+        "status": status,
+        "exit_code": exit_code,
+        "dispatch_target": dispatch_target,
+        "request_id": request_id,
+        "consumer_id": consumer_id,
+        "task": task,
+        "capability": capability,
+        "provider_id": provider_id,
+        "preset_id": preset_id,
+        "model": model,
+        "protocol": protocol,
+        "latency_ms": latency_ms,
+        "usage": usage or {"status": "unknown", "prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+        "cost": cost or {"status": "unknown", "estimated_usd": None, "reserved_ceiling_usd": None},
+        "error_class": error_class,
+        "error_message": error_message,
+        "retryable": retryable,
+        "output_text": output_text,
+        "output_artifacts": output_artifacts or [],
+        "metadata": metadata or {},
+        "redacted_audit": {
+            "input_content_logged": False,
+            "secret_logged": False,
+            "automatic_fallback_used": False,
+            "automatic_retry_used": False,
+        },
+    }
+    jsonschema.validate(result, _schema("capability-execution-result.v2.schema.json"))
+    assert_secretless(result)
+    return result
+
+
+def execute_capability_via_router(
+    *,
+    capability: str,
+    consumer_id: str,
+    task: str,
+    instruction: str,
+    artifacts: Iterable[str | Path] = (),
+    output_dir: str | Path,
+    state_dir: Path | None = None,
+    routing_store: CapabilityRoutingStore | None = None,
+    profile_store: UniversalProfileStore | None = None,
+    secret_store: SecretStore | None = None,
+    data_type: str = "public_input",
+    privacy_tier: str = "public",
+    host_agent_available: bool = True,
+    strict_local: bool = False,
+    allow_cloud_override: bool = False,
+    override_mode: str | None = None,
+    authorized: bool = False,
+    max_cost_usd: float | None = None,
+    request_id: str | None = None,
+    expected_output_schema: dict[str, Any] | None = None,
+    transport: MultimodalHttpTransport | None = None,
+    ledger_path: str | Path | None = None,
+) -> dict[str, Any]:
+    if capability not in UNIVERSAL_CAPABILITIES:
+        raise ValueError(f"unsupported capability: {capability}")
+    out_dir = Path(output_dir).expanduser().resolve()
+    artifact_paths = [Path(p).expanduser().resolve() for p in artifacts]
+    req_id = request_id or f"mpg-{capability}-{uuid.uuid4().hex[:12]}"
+
+    r_store = routing_store or CapabilityRoutingStore(state_dir)
+    p_store = profile_store or UniversalProfileStore(r_store.state_dir)
+    s_store = secret_store
+    if s_store is None:
+        try:
+            from .secrets import KeyringSecretStore
+
+            s_store = KeyringSecretStore()
+        except Exception:
+            s_store = None
+
+    decision = resolve_capability_route(
+        capability,
+        routing_store=r_store,
+        profile_store=p_store,
+        secret_store=s_store,
+        privacy_tier=privacy_tier,
+        host_agent_available=host_agent_available,
+        strict_local=strict_local,
+        allow_cloud_override=allow_cloud_override,
+        override_mode=override_mode,
+    )
+    target = decision.get("dispatch_target")
+
+    if decision["status"] != "ready":
+        return _build_envelope(
+            ok=False,
+            status=decision["status"],
+            exit_code=int(decision.get("exit_code", 2)),
+            dispatch_target=None,
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            provider_id=decision.get("provider_id"),
+            preset_id=decision.get("preset_id"),
+            error_class=decision.get("reason") or "routing_blocked",
+            error_message=decision.get("detail") or decision.get("reason") or "routing blocked",
+            metadata={"recommended_providers": decision.get("recommended_providers", [])},
+        )
+
+    if target == "host_agent":
+        handoff = prepare_host_handoff(
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            instruction=instruction,
+            input_artifacts=artifact_paths,
+            output_dir=out_dir,
+            expected_output_schema=expected_output_schema,
+            privacy_tier=privacy_tier,
+            allow_cloud_override=allow_cloud_override,
+        )
+        host_meta: dict[str, Any] = {
+            "handoff_id": handoff["handoff_id"],
+            "packet_path": handoff["packet_path"],
+            "packet_sha256": handoff["packet_sha256"],
+        }
+        if allow_cloud_override and privacy_tier == "sensitive":
+            host_meta["cloud_override_used"] = True
+        return _build_envelope(
+            ok=False,
+            status="awaiting_host_agent",
+            exit_code=EXIT_AWAITING_HOST_AGENT,
+            dispatch_target="host_agent",
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            metadata=host_meta,
+        )
+
+    if target == "local":
+        return _build_envelope(
+            ok=True,
+            status="delegate_local",
+            exit_code=0,
+            dispatch_target="local",
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            metadata={"local_adapter_id": decision.get("local_adapter_id")},
+        )
+
+    # online_api path
+    profile = decision["profile"]
+    limits = decision["limits"]
+    if not authorized:
+        return _build_envelope(
+            ok=False,
+            status="blocked",
+            exit_code=2,
+            dispatch_target="online_api",
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            provider_id=profile["provider_id"],
+            preset_id=profile["provenance"]["preset_id"],
+            model=profile["model"],
+            protocol=profile["protocol"],
+            error_class="authorization_required",
+            error_message="saving a provider key does not authorize remote calls; pass authorized=True explicitly",
+        )
+
+    ceiling = float(max_cost_usd if max_cost_usd is not None else limits["max_cost_usd_per_call"])
+    if ceiling <= 0:
+        return _build_envelope(
+            ok=False,
+            status="blocked",
+            exit_code=2,
+            dispatch_target="online_api",
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            provider_id=profile["provider_id"],
+            preset_id=profile["provenance"]["preset_id"],
+            model=profile["model"],
+            protocol=profile["protocol"],
+            error_class="invalid_cost_ceiling",
+            error_message="online execution requires a positive max_cost_usd ceiling",
+        )
+    slot_cap = float(limits["max_cost_usd_per_call"])
+    if slot_cap > 0 and ceiling > slot_cap + 1e-12:
+        return _build_envelope(
+            ok=False,
+            status="blocked",
+            exit_code=2,
+            dispatch_target="online_api",
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            provider_id=profile["provider_id"],
+            preset_id=profile["provenance"]["preset_id"],
+            model=profile["model"],
+            protocol=profile["protocol"],
+            error_class="cost_limit_exceeded",
+            error_message="max_cost_usd exceeds the configured slot max_cost_usd_per_call",
+        )
+
+    secret = _resolve_universal_secret(profile["auth_ref"], s_store)
+    if not secret:
+        return _build_envelope(
+            ok=False,
+            status="needs_configuration",
+            exit_code=2,
+            dispatch_target=None,
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            provider_id=profile["provider_id"],
+            preset_id=profile["provenance"]["preset_id"],
+            error_class="credential_missing",
+            error_message="stored credential is missing for selected provider",
+        )
+
+    effective_ledger = Path(ledger_path) if ledger_path is not None else (out_dir / "router-ledger.json")
+    scope_hash = sha256_json(
+        {
+            "consumer_id": consumer_id,
+            "capability": capability,
+            "data_type": data_type,
+            "routing_revision": decision["routing_revision"],
+        }
+    )
+    daily_budget = float(limits["daily_budget_usd"] if limits["daily_budget_usd"] > 0 else ceiling)
+    try:
+        reserve_execution(
+            effective_ledger,
+            request_id=req_id,
+            consent_hash=scope_hash,
+            max_calls=max(1, int(profile["cost_limits"]["max_calls"])),
+            max_cost_usd=max(daily_budget, ceiling),
+            estimated_cost_usd=ceiling,
+        )
+    except ReservationError as exc:
+        err_cls = "request_replay" if "replay" in str(exc) else "cost_limit_exceeded"
+        return _build_envelope(
+            ok=False,
+            status="blocked",
+            exit_code=2,
+            dispatch_target="online_api",
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            provider_id=profile["provider_id"],
+            preset_id=profile["provenance"]["preset_id"],
+            model=profile["model"],
+            protocol=profile["protocol"],
+            error_class=err_cls,
+            error_message=str(exc),
+        )
+
+    active_transport = transport or MultimodalHttpTransport()
+    started = time.perf_counter()
+    try:
+        response = active_transport.execute(
+            profile=profile,
+            capability=capability,
+            instruction=instruction,
+            artifacts=artifact_paths,
+            output_dir=out_dir,
+            request_id=req_id,
+            secret=secret,
+        )
+        out_text = response.get("output_text")
+        if isinstance(out_text, str):
+            out_text = out_text.replace(secret, "[REDACTED]")
+        actual_cost = response.get("estimated_cost_usd")
+        cost_exceeded = actual_cost is not None and float(actual_cost) > ceiling
+        online_meta = dict(response.get("metadata") or {})
+        if allow_cloud_override and privacy_tier == "sensitive":
+            online_meta["cloud_override_used"] = True
+        result = _build_envelope(
+            ok=not cost_exceeded,
+            status="failed" if cost_exceeded else "completed",
+            exit_code=2 if cost_exceeded else 0,
+            dispatch_target="online_api",
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            provider_id=profile["provider_id"],
+            preset_id=profile["provenance"]["preset_id"],
+            model=profile["model"],
+            protocol=profile["protocol"],
+            latency_ms=round((time.perf_counter() - started) * 1000),
+            usage=response.get("usage"),
+            cost={
+                "status": "reported" if actual_cost is not None else "unknown",
+                "estimated_usd": actual_cost,
+                "reserved_ceiling_usd": ceiling,
+            },
+            error_class="cost_limit_exceeded" if cost_exceeded else None,
+            error_message="reported provider cost exceeded ceiling" if cost_exceeded else None,
+            output_text=None if cost_exceeded else out_text,
+            output_artifacts=[] if cost_exceeded else list(response.get("output_artifacts") or []),
+            metadata=online_meta,
+        )
+    except Exception as exc:
+        err_cls, retryable, message = _normalize_error(exc)
+        result = _build_envelope(
+            ok=False,
+            status="failed",
+            exit_code=2,
+            dispatch_target="online_api",
+            request_id=req_id,
+            consumer_id=consumer_id,
+            task=task,
+            capability=capability,
+            provider_id=profile["provider_id"],
+            preset_id=profile["provenance"]["preset_id"],
+            model=profile["model"],
+            protocol=profile["protocol"],
+            latency_ms=round((time.perf_counter() - started) * 1000),
+            cost={"status": "unknown", "estimated_usd": None, "reserved_ceiling_usd": ceiling},
+            error_class=err_cls,
+            error_message=message,
+            retryable=retryable,
+        )
+
+    finalize_execution(
+        effective_ledger,
+        request_id=req_id,
+        status=result["status"],
+        result=result,
+    )
+    return result
+
+
+__all__ = [
+    "CAPABILITY_RESULT_SCHEMA_V2",
+    "MultimodalHttpTransport",
+    "execute_capability_via_router",
+]

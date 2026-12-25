@@ -71,3 +71,36 @@ installed Gateway console entry is added for the lifecycle adapter.
 ## Existing PowerShell build wrapper source
 
 See [the unchanged build wrapper source and operator prerequisites](docs/build-wrapper-source.md). It depends on the caller working directory and current Python environment; the earlier Windows runtime refusal was not retried and no successful wrapper build is claimed.
+
+## Universal 7-capability routing (host-agent-first + incremental v2)
+
+Additive v2 modules (`universal_catalog.py`, `capability_router.py`,
+`host_handoff.py`, `multimodal_execution.py`) and `/api/v2/*` console endpoints
+preserve all existing v1 contracts while adding:
+
+- Unified routing across `text`, `vision`, `asr`, `ocr`, `tts`, `embedding`, and
+  `image_gen` with explicit modes: `host_agent` (`RC=11` pause-and-submit),
+  `online_api`, and `local`.
+- **20 `api_key_only` providers** (single OS keyring key `provider/<id>` reused
+  across all capabilities of that provider) plus **3 executable `minimal_fields`
+  cloud platforms** (Azure OpenAI, Google Vertex AI, AWS Bedrock).
+- **6 host presets**: `antigravity`, `codex`, `claude_code`, `cursor`,
+  `headless_online`, and `strict_local`.
+- **Default-local privacy policy**: `privacy_tier="sensitive"` defaults to
+  `local` (`privacy_requires_local`). Pass `--allow-cloud-override` (or
+  `allow_cloud_override=True`) to explicitly opt in to cloud routing (still
+  requiring `authorized=True` and a positive `max_cost_usd` ceiling for
+  `online_api`). `--strict-local` always forces local.
+
+Quick CLI checks:
+
+```sh
+model-provider-gateway router init-host antigravity
+model-provider-gateway router status
+model-provider-gateway router resolve ocr --privacy-tier sensitive --allow-cloud-override
+model-provider-gateway router mock-smoke --capability asr --mode online_api
+```
+
+See [docs/UNIVERSAL-CAPABILITY-ROUTING.md](docs/UNIVERSAL-CAPABILITY-ROUTING.md)
+for full details. Live online provider endpoints have not been smoke-tested in
+this public source edition; automated tests use synthetic loopback stubs only.

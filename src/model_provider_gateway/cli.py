@@ -20,20 +20,38 @@ from .capability_control import (
     owner_adapter_registry,
     validate_owner_capability_receipt,
 )
+from .capability_router import (
+    HOST_AGENT_PRESETS,
+    PRIVACY_TIERS,
+    ROUTING_MODES,
+    CapabilityRoutingStore,
+    resolve_capability_route,
+    routing_status_summary,
+)
 from .catalog import catalog_list, catalog_show
 from .consent import build_consent_plan
 from .coverage import build_consumer_capability_matrix, consumer_ids, mock_task_for
 from .doctor import doctor
 from .execution import LiteLLMProxyTransport, LiteLLMTransport, build_execution_request, execute_model_request
+from .host_handoff import prepare_host_handoff, submit_host_handoff
 from .litellm_config import render_litellm_config
-from .mock_server import mock_server, mock_smoke
+from .mock_server import _minimal_wav_bytes, mock_server, mock_smoke
+from .multimodal_execution import MultimodalHttpTransport, execute_capability_via_router
 from .onboarding import ProfileStore
 from .online_validation import prepare_online_validation_package, validate_online_validation_package
 from .owner_execution import execute_owner_capability, owner_runtime_doctor, write_owner_runtime_doctor
 from .profile import build_profile, validate_profile
 from .route import build_route_plan, validate_route_plan
 from .runtime import DEFAULT_PROXY_HOST, DEFAULT_PROXY_PORT, DEFAULT_UI_HOST, DEFAULT_UI_PORT, proxy_plan, run_proxy
-from .secrets import resolve_secret_ref
+from .secrets import KeyringSecretStore, resolve_secret_ref
+from .universal_catalog import (
+    UNIVERSAL_CAPABILITIES,
+    UniversalOnboardingService,
+    UniversalProfileStore,
+    build_universal_profile,
+    find_universal_preset,
+    provider_secret_name,
+)
 from .web import serve_ui
 
 _CONSUMERS = consumer_ids()
@@ -208,6 +226,72 @@ def _parser() -> argparse.ArgumentParser:
     proxy_serve_parser.add_argument("--host", default=DEFAULT_PROXY_HOST)
     proxy_serve_parser.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT)
     proxy_serve_parser.add_argument("--state-dir")
+
+    router = sub.add_parser("router")
+    router_sub = router.add_subparsers(dest="router_command", required=True)
+    router_init = router_sub.add_parser("init-host")
+    router_init.add_argument("preset", choices=sorted(HOST_AGENT_PRESETS))
+    router_init.add_argument("--state-dir")
+    router_init.add_argument("--reset-bindings", action="store_true")
+
+    router_status = router_sub.add_parser("status")
+    router_status.add_argument("--state-dir")
+
+    router_bind = router_sub.add_parser("bind")
+    router_bind.add_argument("capability", choices=UNIVERSAL_CAPABILITIES)
+    router_bind.add_argument("--mode", choices=ROUTING_MODES, required=True)
+    router_bind.add_argument("--provider")
+    router_bind.add_argument("--preset")
+    router_bind.add_argument("--profile-id")
+    router_bind.add_argument("--local-adapter")
+    router_bind.add_argument("--max-cost-usd", type=float)
+    router_bind.add_argument("--daily-budget-usd", type=float)
+    router_bind.add_argument("--state-dir")
+
+    router_onboard = router_sub.add_parser("onboard")
+    router_onboard.add_argument("provider_id")
+    router_onboard.add_argument("--preset")
+    router_onboard.add_argument("--profile-id")
+    router_onboard.add_argument("--field", action="append", default=[], help="key=value minimal provider field")
+    router_onboard.add_argument("--api-key-env", help="Environment variable name holding the provider API key")
+    router_onboard.add_argument("--api-key-stdin", action="store_true", help="Read provider API key from stdin")
+    router_onboard.add_argument("--auth-ref-override", help="Use env:/file:/keyring:/dpapi: reference directly")
+    router_onboard.add_argument("--bind-capability", action="append", default=[])
+    router_onboard.add_argument("--state-dir")
+
+    router_resolve = router_sub.add_parser("resolve")
+    router_resolve.add_argument("capability", choices=UNIVERSAL_CAPABILITIES)
+    router_resolve.add_argument("--privacy-tier", choices=PRIVACY_TIERS, default="public")
+    router_resolve.add_argument("--headless", action="store_true")
+    router_resolve.add_argument("--strict-local", action="store_true")
+    router_resolve.add_argument("--allow-cloud-override", action="store_true")
+    router_resolve.add_argument("--override-mode", choices=ROUTING_MODES)
+    router_resolve.add_argument("--state-dir")
+
+    router_smoke = router_sub.add_parser("mock-smoke")
+    router_smoke.add_argument("--capability", choices=UNIVERSAL_CAPABILITIES, required=True)
+    router_smoke.add_argument("--mode", choices=["host_agent", "online_api"], default="online_api")
+
+    handoff = sub.add_parser("handoff")
+    handoff_sub = handoff.add_subparsers(dest="handoff_command", required=True)
+    handoff_prep = handoff_sub.add_parser("prepare")
+    handoff_prep.add_argument("--consumer-id", required=True)
+    handoff_prep.add_argument("--task", required=True)
+    handoff_prep.add_argument("--capability", choices=UNIVERSAL_CAPABILITIES, required=True)
+    handoff_prep.add_argument("--instruction", required=True)
+    handoff_prep.add_argument("--output-dir", required=True)
+    handoff_prep.add_argument("--artifact", action="append", default=[])
+    handoff_prep.add_argument("--schema-file")
+    handoff_prep.add_argument("--privacy-tier", choices=["public", "synthetic", "sensitive"], default="public")
+    handoff_prep.add_argument("--allow-cloud-override", action="store_true")
+    handoff_prep.add_argument("--ttl-seconds", type=int, default=3600)
+
+    handoff_sub_cmd = handoff_sub.add_parser("submit")
+    handoff_sub_cmd.add_argument("--packet", required=True)
+    handoff_sub_cmd.add_argument("--output-dir", required=True)
+    handoff_sub_cmd.add_argument("--result-json")
+    handoff_sub_cmd.add_argument("--output-file", action="append", default=[])
+    handoff_sub_cmd.add_argument("--host-agent-id", default="host_agent")
     return parser
 
 
@@ -282,6 +366,95 @@ def _execution_mock_smoke(
     finally:
         artifact.unlink(missing_ok=True)
         ledger_path.unlink(missing_ok=True)
+
+
+def _router_mock_smoke(capability: str, mode: str) -> dict[str, Any]:
+    default_presets = {
+        "text": "openai-gpt-5-6-luna",
+        "vision": "openai-gpt-5-6-luna",
+        "asr": "openai-gpt-4o-transcribe",
+        "ocr": "mistral-ocr-4-0",
+        "tts": "openai-gpt-4o-mini-tts",
+        "embedding": "openai-text-embedding-3-small",
+        "image_gen": "openai-gpt-image-1",
+    }
+
+    class _SmokeSecrets:
+        def get(self, name: str) -> str | None:
+            return "synthetic-loopback-only" if name.startswith("provider/") else None
+
+        def set(self, name: str, value: str) -> None:
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="mpg-router-smoke-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        r_store = CapabilityRoutingStore(tmp_path)
+        p_store = UniversalProfileStore(tmp_path)
+        artifacts: list[Path] = []
+        if capability in {"vision", "ocr"}:
+            img = tmp_path / "sample.png"
+            img.write_bytes(_PNG_1X1)
+            artifacts.append(img)
+        elif capability == "asr":
+            wav = tmp_path / "sample.wav"
+            wav.write_bytes(_minimal_wav_bytes())
+            artifacts.append(wav)
+        else:
+            txt = tmp_path / "sample.txt"
+            txt.write_text("synthetic loopback smoke", encoding="utf-8")
+            artifacts.append(txt)
+
+        if mode == "host_agent":
+            r_store.bind_slot(capability, mode="host_agent")
+            return execute_capability_via_router(
+                capability=capability,
+                consumer_id="content_studio",
+                task="router_mock_smoke",
+                instruction="Return a synthetic-only response.",
+                artifacts=artifacts,
+                output_dir=tmp_path / "out",
+                routing_store=r_store,
+                profile_store=p_store,
+                secret_store=_SmokeSecrets(),
+                privacy_tier="synthetic",
+            )
+
+        preset_id = default_presets[capability]
+        provider_id, _, _ = find_universal_preset(preset_id)
+        profile = build_universal_profile(
+            preset_id,
+            f"keyring:{provider_secret_name(provider_id)}",
+            profile_id=preset_id,
+            timeout_seconds=5,
+            max_calls=1,
+            max_cost_usd=1.0,
+        )
+        p_store.save(profile)
+        r_store.bind_slot(
+            capability,
+            mode="online_api",
+            provider_id=provider_id,
+            preset_id=preset_id,
+            profile_id=profile["profile_id"],
+            max_cost_usd_per_call=1.0,
+            daily_budget_usd=1.0,
+        )
+        with mock_server() as base_url:
+            return execute_capability_via_router(
+                capability=capability,
+                consumer_id="content_studio",
+                task="router_mock_smoke",
+                instruction="Synthetic loopback smoke.",
+                artifacts=artifacts,
+                output_dir=tmp_path / "out",
+                routing_store=r_store,
+                profile_store=p_store,
+                secret_store=_SmokeSecrets(),
+                privacy_tier="synthetic",
+                authorized=True,
+                max_cost_usd=0.1,
+                transport=MultimodalHttpTransport.loopback_stub(base_url),
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -497,6 +670,113 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 port=args.port,
             )
+        elif args.command == "router":
+            state_dir = Path(args.state_dir).resolve() if getattr(args, "state_dir", None) else None
+            r_store = CapabilityRoutingStore(state_dir)
+            p_store = UniversalProfileStore(state_dir)
+            if args.router_command == "init-host":
+                doc = r_store.apply_host_preset(
+                    args.preset,
+                    preserve_online_bindings=not args.reset_bindings,
+                )
+                _emit(doc)
+            elif args.router_command == "status":
+                _emit(routing_status_summary(routing_store=r_store, profile_store=p_store))
+            elif args.router_command == "bind":
+                doc = r_store.bind_slot(
+                    args.capability,
+                    mode=args.mode,
+                    provider_id=args.provider,
+                    preset_id=args.preset,
+                    profile_id=args.profile_id,
+                    local_adapter_id=args.local_adapter,
+                    max_cost_usd_per_call=args.max_cost_usd,
+                    daily_budget_usd=args.daily_budget_usd,
+                )
+                _emit(doc)
+            elif args.router_command == "onboard":
+                provider_fields: dict[str, str] = {}
+                for raw in args.field:
+                    if "=" not in raw:
+                        raise ValueError(f"invalid --field entry (expected key=value): {raw}")
+                    key, val = raw.split("=", 1)
+                    provider_fields[key.strip()] = val.strip()
+                api_key: str | None = None
+                if args.api_key_env:
+                    api_key = os.environ.get(args.api_key_env)
+                    if not api_key:
+                        raise ValueError(f"environment variable is empty or unset: {args.api_key_env}")
+                elif args.api_key_stdin:
+                    api_key = sys.stdin.read().strip()
+                svc = UniversalOnboardingService(p_store, KeyringSecretStore())
+                result = svc.onboard_provider(
+                    args.provider_id,
+                    api_key=api_key,
+                    preset_id=args.preset,
+                    profile_id=args.profile_id,
+                    provider_fields=provider_fields,
+                    auth_ref_override=args.auth_ref_override,
+                )
+                bound: list[str] = []
+                for cap in args.bind_capability:
+                    if cap in result["profile"]["capabilities"]:
+                        r_store.bind_slot(
+                            cap,
+                            mode="online_api",
+                            provider_id=result["profile"]["provider_id"],
+                            preset_id=result["profile"]["preset_id"],
+                            profile_id=result["profile"]["profile_id"],
+                        )
+                        bound.append(cap)
+                _emit({**result, "bound_capabilities": bound})
+            elif args.router_command == "resolve":
+                result = resolve_capability_route(
+                    args.capability,
+                    routing_store=r_store,
+                    profile_store=p_store,
+                    privacy_tier=args.privacy_tier,
+                    host_agent_available=not args.headless,
+                    strict_local=args.strict_local,
+                    allow_cloud_override=args.allow_cloud_override,
+                    override_mode=args.override_mode,
+                )
+                _emit(result)
+                return int(result.get("exit_code", 0))
+            elif args.router_command == "mock-smoke":
+                result = _router_mock_smoke(args.capability, args.mode)
+                _emit(result)
+                return int(result.get("exit_code", 0 if result.get("ok") else 2))
+            else:
+                raise ValueError("unsupported router command")
+        elif args.command == "handoff":
+            if args.handoff_command == "prepare":
+                expected_schema = _load(args.schema_file) if args.schema_file else None
+                result = prepare_host_handoff(
+                    consumer_id=args.consumer_id,
+                    task=args.task,
+                    capability=args.capability,
+                    instruction=args.instruction,
+                    input_artifacts=args.artifact,
+                    output_dir=args.output_dir,
+                    expected_output_schema=expected_schema,
+                    privacy_tier=args.privacy_tier,
+                    allow_cloud_override=args.allow_cloud_override,
+                    ttl_seconds=args.ttl_seconds,
+                )
+                _emit(result)
+                return int(result["exit_code"])
+            if args.handoff_command == "submit":
+                result_data = _load(args.result_json) if args.result_json else None
+                result = submit_host_handoff(
+                    packet_path=args.packet,
+                    output_dir=args.output_dir,
+                    result_data=result_data,
+                    output_files=args.output_file,
+                    host_agent_id=args.host_agent_id,
+                )
+                _emit(result)
+                return 0
+            raise ValueError("unsupported handoff command")
         else:
             raise ValueError("unsupported command")
         return 0

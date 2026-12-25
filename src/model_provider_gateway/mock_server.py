@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import threading
 import time
 import urllib.error
@@ -11,6 +12,37 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+_MOCK_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def _minimal_wav_bytes() -> bytes:
+    """Return a valid 1-sample silent 16kHz mono PCM WAV payload."""
+    sample_rate = 16000
+    num_channels = 1
+    bits_per_sample = 16
+    data = b"\x00\x00"
+    byte_rate = sample_rate * num_channels * bits_per_sample // 8
+    block_align = num_channels * bits_per_sample // 8
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(data),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        num_channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        len(data),
+    )
+    return header + data
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -25,7 +57,16 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length) or b"{}")
+        raw = self.rfile.read(length) if length > 0 else b""
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        body: dict[str, Any] = {}
+        if "multipart/form-data" not in content_type and raw:
+            stripped = raw.lstrip()
+            if "application/json" in content_type or stripped.startswith(b"{"):
+                with suppress(json.JSONDecodeError, UnicodeDecodeError):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        body = parsed
         server_status = int(getattr(self.server, "response_status", 200))
         server_delay = float(getattr(self.server, "response_delay_seconds", 0.0))
         trigger = str(body.get("mock_trigger") or "")
@@ -71,15 +112,65 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             )
             return
-        if self.path == "/v1/audio/transcriptions":
+        if self.path in {"/v1/audio/transcriptions", "/v1/transcript"}:
             self._json(200, {"text": "mock transcript", "model": body.get("model", "mock-asr")})
+            return
+        if self.path == "/v1/ocr":
+            self._json(
+                200,
+                {
+                    "pages": [{"index": 0, "markdown": "mock-ocr-ok"}],
+                    "model": body.get("model", "mock-ocr"),
+                },
+            )
+            return
+        if self.path == "/v1/audio/speech":
+            self._bytes(200, _minimal_wav_bytes(), "audio/wav")
+            return
+        if self.path == "/v1/embeddings":
+            self._json(
+                200,
+                {
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3, 0.4]}],
+                    "model": body.get("model", "mock-embedding"),
+                    "usage": {"prompt_tokens": 2, "total_tokens": 2},
+                },
+            )
+            return
+        if self.path == "/v1/images/generations":
+            self._json(200, {"data": [{"b64_json": _MOCK_PNG_B64}]})
+            return
+        if self.path.startswith("/v1/models/") and self.path.endswith(":generateContent"):
+            self._json(
+                200,
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "image/png",
+                                            "data": _MOCK_PNG_B64,
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
             return
         self._json(404, {"error": {"type": "not_found"}})
 
     def _json(self, status: int, value: dict[str, Any]) -> None:
         payload = json.dumps(value).encode("utf-8")
+        self._bytes(status, payload, "application/json")
+
+    def _bytes(self, status: int, payload: bytes, content_type: str) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         with suppress(BrokenPipeError, ConnectionAbortedError, ConnectionResetError):

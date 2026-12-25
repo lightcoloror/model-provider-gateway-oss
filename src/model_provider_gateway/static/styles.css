@@ -139,6 +139,24 @@ tbody tr:last-child td { border-bottom: 0; }
 .toast[data-kind="success"] { background: #176f60; }
 .toast[data-kind="error"] { background: #a23b23; }
 
+.routing-section { margin-top: 22px; padding: 18px 0 4px; }
+.host-preset-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.inline-label { margin-top: 0; white-space: nowrap; color: #455463; font-size: 13px; }
+.host-preset-bar select { width: min(340px, 60vw); min-height: 40px; }
+.routing-desc { margin: -6px 0 12px; color: #52606d; font-size: 13px; }
+.routing-table .mode-select { min-height: 34px; padding: 4px 8px; min-width: 156px; }
+.slot-badge { display: inline-block; padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+.slot-host { color: #0f5f50; background: #e6f4ef; }
+.slot-ready { color: #1b5299; background: #eaf2fb; }
+.slot-missing { color: #9a3412; background: #fff1eb; }
+.slot-local { color: #475569; background: #edf0f4; }
+.button-link { padding: 4px 8px; border: 0; background: transparent; color: #1b5eb5; font-weight: 700; cursor: pointer; }
+.button-link.muted { color: #52606d; }
+.button-link:hover { text-decoration: underline; }
+.field-hint { margin-top: -4px; color: #12705f; font-size: 12px; }
+.checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: #344150; margin-top: 6px; }
+.checkbox-row input[type="checkbox"] { width: auto; min-height: auto; }
+
 @media (max-width: 920px) {
   .workspace { grid-template-columns: 1fr; }
 }

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/lightcoloror/model-provider-gateway/schemas/host-handoff-submission.v1.schema.json",
+  "title": "Model Provider Gateway host-handoff-submission.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "status",
+    "ok",
+    "handoff_id",
+    "packet_sha256",
+    "consumer_id",
+    "task",
+    "capability",
+    "host_agent_id",
+    "submitted_at",
+    "result_data",
+    "output_artifacts",
+    "submission_sha256"
+  ],
+  "properties": {
+    "schema": {"const": "model_provider_gateway.host_handoff_submission.v1"},
+    "status": {"const": "completed"},
+    "ok": {"const": true},
+    "handoff_id": {"type": "string", "minLength": 8, "maxLength": 128},
+    "packet_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "consumer_id": {"type": "string", "minLength": 1, "maxLength": 64},
+    "task": {"type": "string", "minLength": 1, "maxLength": 128},
+    "capability": {"enum": ["text", "vision", "asr", "ocr", "tts", "embedding", "image_gen"]},
+    "host_agent_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "submitted_at": {"type": "string", "format": "date-time"},
+    "result_data": {},
+    "output_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "bytes", "mime_type"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "bytes": {"type": "integer", "minimum": 1},
+          "mime_type": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "submission_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

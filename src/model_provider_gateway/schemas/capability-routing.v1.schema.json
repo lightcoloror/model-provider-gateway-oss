@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/lightcoloror/model-provider-gateway/schemas/capability-routing.v1.schema.json",
+  "title": "Model Provider Gateway capability-routing.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "host_agent_preset", "slots", "updated_at", "routing_revision"],
+  "properties": {
+    "schema": {"const": "model_provider_gateway.capability_routing.v1"},
+    "host_agent_preset": {
+      "enum": ["antigravity", "codex", "claude_code", "cursor", "headless_online", "strict_local"]
+    },
+    "slots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "vision", "asr", "ocr", "tts", "embedding", "image_gen"],
+      "properties": {
+        "text": {"$ref": "#/$defs/slot"},
+        "vision": {"$ref": "#/$defs/slot"},
+        "asr": {"$ref": "#/$defs/slot"},
+        "ocr": {"$ref": "#/$defs/slot"},
+        "tts": {"$ref": "#/$defs/slot"},
+        "embedding": {"$ref": "#/$defs/slot"},
+        "image_gen": {"$ref": "#/$defs/slot"}
+      }
+    },
+    "updated_at": {"type": "string", "format": "date-time"},
+    "routing_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "$defs": {
+    "slot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "provider_id",
+        "preset_id",
+        "profile_id",
+        "local_adapter_id",
+        "max_cost_usd_per_call",
+        "daily_budget_usd"
+      ],
+      "properties": {
+        "mode": {"enum": ["host_agent", "online_api", "local"]},
+        "provider_id": {"type": ["string", "null"]},
+        "preset_id": {"type": ["string", "null"]},
+        "profile_id": {"type": ["string", "null"]},
+        "local_adapter_id": {"type": ["string", "null"]},
+        "max_cost_usd_per_call": {"type": ["number", "null"], "minimum": 0},
+        "daily_budget_usd": {"type": ["number", "null"], "minimum": 0}
+      }
+    }
+  }
+}

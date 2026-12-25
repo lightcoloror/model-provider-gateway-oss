@@ -25,10 +25,39 @@
     <main>
       <section class="intro-band">
         <div>
-          <h2>选供应商，填入 API Key</h2>
-          <p>请求地址、协议、默认模型与能力已由审核预设填好。保存配置不会调用模型。</p>
+          <h2>宿主 AI Agent 优先直替，缺口能力选供应商填 1 个 API Key</h2>
+          <p>能由当前 AI Agent 直接代工的能力无需配 Key；缺口能力自动高亮，点击「去配置」即可完成。</p>
         </div>
         <button id="mock-smoke" class="button button-secondary" type="button">运行本地自检</button>
+      </section>
+
+      <section class="routing-section" aria-label="宿主 AI Agent 与 7 大能力路由">
+        <div class="section-heading">
+          <div>
+            <p class="step">00</p>
+            <h2>宿主 AI Agent 与 7 大能力路由</h2>
+          </div>
+          <div class="host-preset-bar">
+            <label class="inline-label" for="host-agent-preset">当前宿主</label>
+            <select id="host-agent-preset" aria-label="选择宿主 AI Agent 预设"></select>
+            <button id="apply-host-preset" class="button button-secondary" type="button">应用预设</button>
+          </div>
+        </div>
+        <p id="host-preset-desc" class="routing-desc">正在读取 7 大能力路由状态…</p>
+        <div class="table-wrap">
+          <table class="routing-table">
+            <thead>
+              <tr>
+                <th>能力槽位</th>
+                <th>路由模式</th>
+                <th>状态</th>
+                <th>绑定供应商 / 适配器</th>
+                <th>快速操作</th>
+              </tr>
+            </thead>
+            <tbody id="routing-body"></tbody>
+          </table>
+        </div>
       </section>
 
       <section class="workspace" aria-label="供应商配置">
@@ -48,6 +77,7 @@
                 <option value="ocr">OCR</option>
                 <option value="tts">TTS</option>
                 <option value="embedding">Embedding</option>
+                <option value="image_gen">生图</option>
               </select>
             </div>
           </div>
@@ -77,6 +107,7 @@
               <input id="api-key" name="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴供应商 API Key" required />
               <button id="toggle-key" class="button-text" type="button" aria-label="显示或隐藏 API Key">显示</button>
             </div>
+            <small id="api-key-hint" class="field-hint" hidden></small>
 
             <label for="model-preset">默认模型</label>
             <select id="model-preset" name="model-preset"></select>
@@ -84,6 +115,11 @@
             <div id="provider-fields" class="provider-fields" aria-live="polite"></div>
 
             <div id="provider-blocked" class="provider-blocked" hidden></div>
+
+            <label class="checkbox-row" for="auto-bind-slots">
+              <input id="auto-bind-slots" type="checkbox" checked />
+              <span>保存后自动绑定该预设支持的能力槽位（优先补齐缺口）</span>
+            </label>
 
             <label for="profile-id">配置名称</label>
             <input id="profile-id" name="profile-id" type="text" maxlength="64" placeholder="自动生成" />

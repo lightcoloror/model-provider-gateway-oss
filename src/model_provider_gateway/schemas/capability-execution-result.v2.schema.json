@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/lightcoloror/model-provider-gateway/schemas/capability-execution-result.v2.schema.json",
+  "title": "Model Provider Gateway capability-execution-result.v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "ok",
+    "status",
+    "exit_code",
+    "dispatch_target",
+    "request_id",
+    "consumer_id",
+    "task",
+    "capability",
+    "provider_id",
+    "preset_id",
+    "model",
+    "protocol",
+    "latency_ms",
+    "usage",
+    "cost",
+    "error_class",
+    "error_message",
+    "retryable",
+    "output_text",
+    "output_artifacts",
+    "metadata",
+    "redacted_audit"
+  ],
+  "properties": {
+    "schema": {"const": "model_provider_gateway.capability_execution_result.v2"},
+    "ok": {"type": "boolean"},
+    "status": {"enum": ["completed", "awaiting_host_agent", "delegate_local", "needs_configuration", "blocked", "failed"]},
+    "exit_code": {"type": "integer"},
+    "dispatch_target": {"enum": ["host_agent", "online_api", "local", null]},
+    "request_id": {"type": ["string", "null"]},
+    "consumer_id": {"type": "string"},
+    "task": {"type": "string"},
+    "capability": {"enum": ["text", "vision", "asr", "ocr", "tts", "embedding", "image_gen"]},
+    "provider_id": {"type": ["string", "null"]},
+    "preset_id": {"type": ["string", "null"]},
+    "model": {"type": ["string", "null"]},
+    "protocol": {"type": ["string", "null"]},
+    "latency_ms": {"type": "integer", "minimum": 0},
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "prompt_tokens", "completion_tokens", "total_tokens"],
+      "properties": {
+        "status": {"enum": ["reported", "unknown"]},
+        "prompt_tokens": {"type": ["integer", "null"]},
+        "completion_tokens": {"type": ["integer", "null"]},
+        "total_tokens": {"type": ["integer", "null"]}
+      }
+    },
+    "cost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "estimated_usd", "reserved_ceiling_usd"],
+      "properties": {
+        "status": {"enum": ["reported", "unknown"]},
+        "estimated_usd": {"type": ["number", "null"]},
+        "reserved_ceiling_usd": {"type": ["number", "null"]}
+      }
+    },
+    "error_class": {"type": ["string", "null"]},
+    "error_message": {"type": ["string", "null"]},
+    "retryable": {"type": "boolean"},
+    "output_text": {"type": ["string", "null"]},
+    "output_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "bytes", "mime_type"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "bytes": {"type": "integer", "minimum": 1},
+          "mime_type": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "metadata": {"type": "object"},
+    "redacted_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_content_logged", "secret_logged", "automatic_fallback_used", "automatic_retry_used"],
+      "properties": {
+        "input_content_logged": {"const": false},
+        "secret_logged": {"const": false},
+        "automatic_fallback_used": {"const": false},
+        "automatic_retry_used": {"const": false}
+      }
+    }
+  }
+}
