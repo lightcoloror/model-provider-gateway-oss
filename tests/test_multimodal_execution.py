@@ -155,8 +155,20 @@ def test_cosyvoice_dependency_failure_is_explicit(monkeypatch: pytest.MonkeyPatc
     "https://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com.example.org/image.png",
     "https://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com@127.0.0.1/image.png",
     "http://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com/image.png",
+    "https://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com:444/image.png",
+    "https://dashscope-result-sh.oss-cn-shanghai-internal.aliyuncs.com/image.png",
+    "https://dashscope-a717.oss-cn-shanghai-internal.aliyuncs.com/image.png",
+    "https://dashscope-dead.oss-accelerate.aliyuncs.com/image.png",
+    "https://customer-bucket.oss-cn-shanghai.aliyuncs.com/image.png",
+    "https://169.254.169.254/image.png",
+    "https://[::1]/image.png",
+    "https://[::1/image.png?private-marker",
 ])
-def test_dashscope_image_rejects_unreviewed_downloads(url: str) -> None:
+def test_dashscope_image_rejects_unreviewed_downloads(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_opener(*args: object) -> None:
+        pytest.fail("unreviewed URL reached the HTTP opener")
+
+    monkeypatch.setattr("urllib.request.build_opener", unexpected_opener)
     with pytest.raises(ValueError, match="unreviewed image destination"):
         MultimodalHttpTransport()._dashscope_image_bytes(url, 1)
 

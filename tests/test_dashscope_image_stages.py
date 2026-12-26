@@ -21,8 +21,15 @@ class DashScopeStages(unittest.TestCase):
         route = dict(status="ready", dispatch_target="online_api", profile=profile, routing_revision=1,
                      limits={"max_cost_usd_per_call": 1, "daily_budget_usd": 1})
         url = "https://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com/image.png?private-marker"
-        if case == "untrusted":
-            url = "https://example.invalid/private-marker"
+        if case == "accelerated":
+            url = "https://dashscope-7c2c.oss-accelerate.aliyuncs.com/image.png?private-marker"
+        elif case == "regional":
+            url = "https://DashScope-A717.oss-cn-shanghai.aliyuncs.com:443/image.png?private-marker"
+        elif case == "untrusted":
+            url = (
+                "https://private-user:private-password@example.invalid:8443/private-marker"
+                "?Signature=private-signature&SecurityToken=private-token#private-fragment"
+            )
         payload = {"output": {"choices": [{"message": {"content": [{"image": url}]}}]}}
         png = b"\x89PNG\r\n\x1a\nstub"
         generation = StubResponse(json.dumps(payload).encode())
@@ -65,6 +72,7 @@ class DashScopeStages(unittest.TestCase):
                 routing_store=object(), profile_store=object(), secret_store=object(),
             )
         finalize.assert_called_once()
+        self.assertEqual(finalize.call_args.kwargs["result"], result)
         self.assertEqual(result["ok"], failure is None, result)
         self.assertEqual(result["error_class"], kind)
         self.assertEqual(result["retryable"], kind in ("timeout", "rate_limited"))
@@ -87,11 +95,24 @@ class DashScopeStages(unittest.TestCase):
         self.assertEqual([c.kwargs["timeout"] for c in opener.open.call_args_list], expected_timeouts)
         if opener.open.call_count == 2:
             self.assertEqual(opener.open.call_args_list[1].args, (url,))
-        for marker in ("private-marker", "synthetic-only", "aliyuncs.com"):
+        if case == "untrusted":
+            self.assertEqual(stages["oss_download"]["blocked_host"], "https://example.invalid")
+        else:
+            self.assertNotIn("blocked_host", stages.get("oss_download", {}))
+        for marker in (
+            "private-marker", "synthetic-only", "aliyuncs.com", "private-user", "private-password",
+            "8443", "Signature", "SecurityToken", "private-signature", "private-token", "private-fragment",
+        ):
             self.assertNotIn(marker, json.dumps(result))
 
     def test_success(self):
         self.run_case("normal")
+
+    def test_accelerated_oss(self):
+        self.run_case("accelerated")
+
+    def test_regional_oss(self):
+        self.run_case("regional")
 
     def test_preserve_long_timeout(self):
         self.run_case("long", timeout=120)

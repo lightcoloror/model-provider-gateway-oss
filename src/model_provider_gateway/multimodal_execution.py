@@ -41,7 +41,33 @@ from .secrets import SecretStore, resolve_secret_ref
 from .universal_catalog import UNIVERSAL_CAPABILITIES, UniversalProfileStore
 
 CAPABILITY_RESULT_SCHEMA_V2 = "model_provider_gateway.capability_execution_result.v2"
-_DASHSCOPE_RESULT_HOST = re.compile(r"dashscope-result(?:-[a-z0-9-]+)?\.oss-[a-z0-9-]+\.aliyuncs\.com")
+# https://help.aliyun.com/zh/model-studio/text-to-image-api-reference#图片输出存储域名
+_DASHSCOPE_RESULT_REGIONS = {
+    "bj": "beijing",
+    "cd": "chengdu",
+    "gz": "guangzhou",
+    "hy": "heyuan",
+    "hz": "hangzhou",
+    "sh": "shanghai",
+    "sz": "shenzhen",
+    "wlcb": "wulanchabu",
+    "wlcb-acdr-1": "wulanchabu-acdr-1",
+    "zjk": "zhangjiakou",
+}
+# Qwen image output also uses these buckets on public regional and accelerated OSS endpoints.
+# https://help.aliyun.com/zh/model-studio/qwen-image-edit-api
+_DASHSCOPE_IMAGE_BUCKETS = {
+    "0484", "2522", "31d9", "35f9", "5496", "5859", "64e9",
+    "66f3", "7c2c", "7e0f", "7f1f", "a717", "c72b", "cc75",
+}
+_DASHSCOPE_RESULT_HOSTS = {
+    f"dashscope-result-{bucket}.oss-cn-{region}.aliyuncs.com"
+    for bucket, region in _DASHSCOPE_RESULT_REGIONS.items()
+} | {
+    f"dashscope-{bucket}.oss-{endpoint}.aliyuncs.com"
+    for endpoint in {"accelerate", *(f"cn-{region}" for region in _DASHSCOPE_RESULT_REGIONS.values())}
+    for bucket in _DASHSCOPE_IMAGE_BUCKETS
+}
 _MAX_GENERATED_IMAGE_BYTES = 32 * 1024 * 1024
 
 
@@ -370,13 +396,28 @@ class MultimodalHttpTransport:
         self, image_url: str, timeout: int, *, metadata: dict[str, Any] | None = None,
     ) -> bytes:
         with (_image_stage(metadata, "oss_download") if metadata is not None else nullcontext()) as metrics:
-            parsed = urlparse(image_url)
+            try:
+                parsed = urlparse(image_url)
+            except ValueError:
+                if metrics is not None:
+                    metrics["blocked_host"] = None
+                raise ValueError("DashScope returned an unreviewed image destination") from None
+            hostname = parsed.hostname
             if self.mode == "loopback_stub":
                 mock = urlparse(self._base_url_override or "")
                 allowed = parsed.scheme == mock.scheme and parsed.netloc == mock.netloc
             else:
-                allowed = parsed.scheme == "https" and _DASHSCOPE_RESULT_HOST.fullmatch(parsed.netloc)
+                allowed = (
+                    parsed.scheme == "https"
+                    and hostname in _DASHSCOPE_RESULT_HOSTS
+                    and parsed.netloc.lower() in {hostname, f"{hostname}:443"}
+                )
             if not allowed:
+                if metrics is not None:
+                    metrics["blocked_host"] = None
+                    if parsed.scheme and hostname and re.fullmatch(r"[a-z0-9.:-]{1,253}", hostname):
+                        display_host = f"[{hostname}]" if ":" in hostname else hostname
+                        metrics["blocked_host"] = f"{parsed.scheme}://{display_host}"
                 raise ValueError("DashScope returned an unreviewed image destination")
             with urllib.request.build_opener(_NoRedirect()).open(image_url, timeout=timeout) as response:
                 if metrics is not None:
