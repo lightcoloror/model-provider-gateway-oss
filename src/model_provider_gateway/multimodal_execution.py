@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import tempfile
@@ -986,6 +987,7 @@ def execute_capability_via_router(
         routing_store=r_store,
         profile_store=p_store,
         secret_store=s_store,
+        data_type=data_type,
         privacy_tier=privacy_tier,
         biometric_data=biometric_data,
         host_agent_available=host_agent_available,
@@ -1087,7 +1089,7 @@ def execute_capability_via_router(
         )
 
     ceiling = float(max_cost_usd if max_cost_usd is not None else limits["max_cost_usd_per_call"])
-    if ceiling <= 0:
+    if not math.isfinite(ceiling) or ceiling <= 0:
         return build_result(
             ok=False,
             status="blocked",
@@ -1102,7 +1104,7 @@ def execute_capability_via_router(
             model=profile["model"],
             protocol=profile["protocol"],
             error_class="invalid_cost_ceiling",
-            error_message="online execution requires a positive max_cost_usd ceiling",
+            error_message="online execution requires a finite, positive max_cost_usd ceiling",
         )
     slot_cap = float(limits["max_cost_usd_per_call"])
     if slot_cap > 0 and ceiling > slot_cap + 1e-12:
@@ -1149,14 +1151,17 @@ def execute_capability_via_router(
             "routing_revision": decision["routing_revision"],
         }
     )
-    daily_budget = float(limits["daily_budget_usd"] if limits["daily_budget_usd"] > 0 else ceiling)
+    configured_budget = limits["daily_budget_usd"]
+    daily_budget = float(configured_budget) if configured_budget is not None else ceiling
     try:
+        if daily_budget == 0:
+            raise ReservationError("daily budget is zero")
         reserve_execution(
             effective_ledger,
             request_id=req_id,
             consent_hash=scope_hash,
             max_calls=max(1, int(profile["cost_limits"]["max_calls"])),
-            max_cost_usd=max(daily_budget, ceiling),
+            max_cost_usd=daily_budget,
             estimated_cost_usd=ceiling,
         )
     except ReservationError as exc:

@@ -440,6 +440,7 @@ def resolve_capability_route(
     secret_store: SecretStore | None = None,
     privacy_tier: str = "public",
     biometric_data: bool = False,
+    data_type: str = "public_input",
     host_agent_available: bool = True,
     strict_local: bool = False,
     allow_cloud_override: bool = False,
@@ -463,7 +464,7 @@ def resolve_capability_route(
     slot = routing["slots"][capability]
     preset_name = routing["host_agent_preset"]
     effective_mode = override_mode or slot["mode"]
-    if biometric_data:
+    if biometric_data or "biometric" in data_type.casefold():
         privacy_tier = "sensitive"
     sensitive = privacy_tier == "sensitive"
     cloud_override_active = allow_cloud_override and sensitive and not strict_local
@@ -549,24 +550,25 @@ def resolve_capability_route(
         }
 
     # online_api path
-    if sensitive:
-        if not authorized:
-            reason = "authorization_required"
-            detail = "Sensitive online routing requires authorized=True."
-        elif max_cost_usd is None or not math.isfinite(max_cost_usd) or max_cost_usd <= 0:
-            reason = "invalid_cost_ceiling"
-            detail = "Sensitive online routing requires an explicit, finite, positive max_cost_usd."
-        else:
-            reason = None
-        if reason is not None:
-            return {
-                **base,
-                "status": "blocked",
-                "reason": reason,
-                "dispatch_target": None,
-                "exit_code": 2,
-                "detail": detail,
-            }
+    reason = None
+    if sensitive and not authorized:
+        reason = "authorization_required"
+        detail = "Sensitive online routing requires authorized=True."
+    elif max_cost_usd is not None and not math.isfinite(max_cost_usd):
+        reason = "invalid_cost_ceiling"
+        detail = "Online routing requires a finite max_cost_usd."
+    elif sensitive and (max_cost_usd is None or max_cost_usd <= 0):
+        reason = "invalid_cost_ceiling"
+        detail = "Sensitive online routing requires an explicit, positive max_cost_usd."
+    if reason is not None:
+        return {
+            **base,
+            "status": "blocked",
+            "reason": reason,
+            "dispatch_target": None,
+            "exit_code": 2,
+            "detail": detail,
+        }
 
     provider_id = slot.get("provider_id")
     if not provider_id:
@@ -605,6 +607,8 @@ def resolve_capability_route(
             "setup_mode": provider["setup_mode"],
         }
 
+    configured_budget = slot.get("daily_budget_usd")
+    daily_budget = float(configured_budget) if configured_budget is not None else 5.0
     if profile is None and preset_id:
         from .universal_catalog import build_universal_profile
 
@@ -614,7 +618,7 @@ def resolve_capability_route(
             effective_ref,
             profile_id=preset_id,
             provider_fields={},
-            max_cost_usd=float(slot.get("daily_budget_usd") or 5.0),
+            max_cost_usd=daily_budget,
         )
 
     return {
@@ -629,9 +633,7 @@ def resolve_capability_route(
             "max_cost_usd_per_call": (
                 float(slot["max_cost_usd_per_call"]) if slot.get("max_cost_usd_per_call") is not None else 1.0
             ),
-            "daily_budget_usd": (
-                float(slot["daily_budget_usd"]) if slot.get("daily_budget_usd") is not None else 5.0
-            ),
+            "daily_budget_usd": daily_budget,
         },
     }
 

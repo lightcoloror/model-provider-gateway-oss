@@ -269,6 +269,56 @@ def test_authorization_cost_replay_and_error_guards(tmp_path: Path) -> None:
     assert limited["retryable"] is True
 
 
+@pytest.mark.parametrize(
+    ("data_type", "daily_budget", "ceiling", "error_class"),
+    [
+        ("biometric_data", 1.0, 0.1, "privacy_requires_local"),
+        ("public_input", 0.0, 0.1, "cost_limit_exceeded"),
+        ("public_input", 0.0, 1e-13, "cost_limit_exceeded"),
+        ("public_input", 0.05, 0.1, "cost_limit_exceeded"),
+        ("public_input", 1.0, float("nan"), "invalid_cost_ceiling"),
+        ("public_input", 1.0, float("inf"), "invalid_cost_ceiling"),
+        ("public_input", 1.0, float("-inf"), "invalid_cost_ceiling"),
+    ],
+)
+def test_public_privacy_and_budget_guards_block_before_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    data_type: str,
+    daily_budget: float,
+    ceiling: float,
+    error_class: str,
+) -> None:
+    routing = CapabilityRoutingStore(tmp_path)
+    secrets = MemorySecrets()
+    secrets.set("provider/openai", "synthetic-key")
+    routing.bind_slot("text", mode="online_api", provider_id="openai", daily_budget_usd=daily_budget)
+    ledger_path = tmp_path / "ledger.json"
+
+    def unexpected_execute(*args: object, **kwargs: object) -> None:
+        pytest.fail("A blocked request reached the online transport")
+
+    monkeypatch.setattr(MultimodalHttpTransport, "execute", unexpected_execute)
+    result = execute_capability_via_router(
+        capability="text",
+        consumer_id="content_studio",
+        task="rewrite",
+        instruction="synthetic input",
+        output_dir=tmp_path / "out",
+        routing_store=routing,
+        secret_store=secrets,
+        data_type=data_type,
+        privacy_tier="public",
+        authorized=True,
+        max_cost_usd=ceiling,
+        ledger_path=ledger_path,
+    )
+
+    assert result["status"] == "blocked"
+    assert result["error_class"] == error_class
+    assert not ledger_path.exists()
+
+
 def test_host_agent_dispatch_returns_rc11(tmp_path: Path) -> None:
     r_store = CapabilityRoutingStore(tmp_path)
     p_store = UniversalProfileStore(tmp_path)

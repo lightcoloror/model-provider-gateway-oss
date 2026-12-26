@@ -199,7 +199,26 @@ def test_sensitive_default_local_supports_explicit_allow_cloud_override(tmp_path
     assert strict_wins["cloud_override_active"] is False
 
 
-@pytest.mark.parametrize("privacy", [{"privacy_tier": "sensitive"}, {"biometric_data": True}])
+def test_zero_daily_budget_is_preserved_in_generated_profile(tmp_path: Path) -> None:
+    routing = CapabilityRoutingStore(tmp_path)
+    secrets = MemorySecrets()
+    secrets.set("provider/openai", "synthetic-key")
+    routing.bind_slot("text", mode="online_api", provider_id="openai", daily_budget_usd=0)
+
+    decision = resolve_capability_route("text", routing_store=routing, secret_store=secrets)
+
+    assert decision["limits"]["daily_budget_usd"] == 0
+    assert decision["profile"]["cost_limits"]["max_cost_usd"] == 0
+
+
+@pytest.mark.parametrize(
+    "privacy",
+    [
+        {"privacy_tier": "sensitive"},
+        {"biometric_data": True},
+        {"privacy_tier": "public", "data_type": "Biometric_Voice_Template"},
+    ],
+)
 @pytest.mark.parametrize(
     ("capability", "options", "target", "reason"),
     [
