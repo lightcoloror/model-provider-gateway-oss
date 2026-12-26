@@ -41,6 +41,10 @@ UNIVERSAL_PROTOCOLS = (
     "embeddings",
     "image_generations",
     "gemini_image",
+    "dashscope_asr",
+    "dashscope_cosyvoice",
+    "dashscope_image",
+    "minimax_tts",
 )
 AUTH_REF_V2 = re.compile(r"^(env|keyring|dpapi|file):[A-Za-z0-9_.:/\\-]+$")
 _DEFAULT_ENDPOINT_BY_PROTOCOL = {
@@ -54,7 +58,24 @@ _DEFAULT_ENDPOINT_BY_PROTOCOL = {
     "embeddings": "/embeddings",
     "image_generations": "/images/generations",
     "gemini_image": "/models/{model}:generateContent",
+    "dashscope_asr": "/chat/completions",
+    "dashscope_cosyvoice": "/api-ws/v1/inference",
+    "dashscope_image": "/api/v1/services/aigc/multimodal-generation/generation",
+    "minimax_tts": "/t2a_v2",
 }
+
+_LEGACY_MULTIMODAL_ROUTES = {
+    "dashscope-qwen3-asr-flash": ("audio_transcriptions", "/audio/transcriptions"),
+    "dashscope-cosyvoice-v2": ("audio_speech", "/audio/speech"),
+    "dashscope-qwen-image-2-0-pro": ("image_generations", "/images/generations"),
+    "minimax-speech-02-hd": ("audio_speech", "/audio/speech"),
+}
+
+
+def _preset_base_url(base_url: str, protocol: str) -> str:
+    if protocol in {"dashscope_cosyvoice", "dashscope_image"}:
+        return base_url.removesuffix("/compatible-mode/v1")
+    return base_url
 
 
 def _preset(
@@ -178,17 +199,15 @@ def _build_universal_providers() -> dict[str, dict[str, Any]]:
                 "dashscope-qwen3-asr-flash",
                 "qwen3-asr-flash",
                 ("asr",),
-                protocol="audio_transcriptions",
-                endpoint_path="/audio/transcriptions",
+                protocol="dashscope_asr",
                 evidence="Alibaba Bailian DashScope short-chunk ASR preset (key-only)",
             ),
             _preset(
                 "dashscope-cosyvoice-v2",
                 "cosyvoice-v2",
                 ("tts",),
-                protocol="audio_speech",
-                endpoint_path="/audio/speech",
-                provider_options={"voice": "longxiaochun", "response_format": "wav"},
+                protocol="dashscope_cosyvoice",
+                provider_options={"voice": "longxiaochun_v2", "response_format": "wav"},
                 evidence="Alibaba Bailian DashScope CosyVoice TTS preset",
             ),
             _preset(
@@ -203,9 +222,15 @@ def _build_universal_providers() -> dict[str, dict[str, Any]]:
                 "dashscope-qwen-image-2-0-pro",
                 "qwen-image-2.0-pro",
                 ("image_gen",),
-                protocol="image_generations",
-                endpoint_path="/images/generations",
+                protocol="dashscope_image",
                 evidence="SMCS cover-image-providers.v1 dashscope_qwen_image preset",
+            ),
+            _preset(
+                "dashscope-qwen-image-2-1-turbo",
+                "qwen-image-2.1-turbo",
+                ("image_gen",),
+                protocol="dashscope_image",
+                evidence="Alibaba Model Studio Qwen-Image synchronous DashScope API reference",
             ),
         ],
         "siliconflow": [
@@ -320,7 +345,7 @@ def _build_universal_providers() -> dict[str, dict[str, Any]]:
         "base_url": "https://api.minimaxi.com/v1",
         "destination": "api.minimaxi.com",
         "auth_env": "MINIMAX_API_KEY",
-        "protocols": ["chat_completions", "audio_speech"],
+        "protocols": ["chat_completions", "minimax_tts"],
         "models": [
             _preset(
                 "minimax-m1",
@@ -334,8 +359,7 @@ def _build_universal_providers() -> dict[str, dict[str, Any]]:
                 "minimax-speech-02-hd",
                 "speech-02-hd",
                 ("tts",),
-                protocol="audio_speech",
-                endpoint_path="/audio/speech",
+                protocol="minimax_tts",
                 provider_options={"voice": "male-qn-qingse", "response_format": "wav"},
                 evidence="MiniMax speech TTS API preset",
             ),
@@ -836,7 +860,7 @@ def build_universal_profile(
         "provider_id": provider_id,
         "setup_mode": provider["setup_mode"],
         "protocol": preset["protocol"],
-        "base_url": resolved["base_url"],
+        "base_url": _preset_base_url(resolved["base_url"], preset["protocol"]),
         "endpoint_path": preset["endpoint_path"],
         "auth_ref": auth_ref,
         "model": chosen_model,
@@ -887,7 +911,7 @@ def validate_universal_profile(profile: dict[str, Any], *, allow_advanced: bool 
     expected = {
         "provider_id": provider_id,
         "setup_mode": provider["setup_mode"],
-        "base_url": resolved["base_url"],
+        "base_url": _preset_base_url(resolved["base_url"], preset["protocol"]),
         "endpoint_path": preset["endpoint_path"],
         "protocol": preset["protocol"],
         "model": expected_model,
@@ -940,6 +964,32 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         temp.unlink(missing_ok=True)
 
 
+def _upgrade_multimodal_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    preset_id = (profile.get("provenance") or {}).get("preset_id")
+    legacy_route = _LEGACY_MULTIMODAL_ROUTES.get(preset_id)
+    if legacy_route == (profile.get("protocol"), profile.get("endpoint_path")):
+        jsonschema.validate(profile, _schema("provider-profile.v2.schema.json"))
+        assert_secretless(profile)
+        provider_id, _, preset = find_universal_preset(preset_id)
+        resolved = resolve_universal_provider_fields(provider_id, profile["provider_fields"])
+        if profile["base_url"] != resolved["base_url"] or profile["route_revision"] != universal_profile_revision(
+            profile
+        ):
+            raise ValueError("legacy multimodal profile route drifted")
+        options = dict(profile["provider_options"])
+        if preset_id == "dashscope-cosyvoice-v2" and options.get("voice") == "longxiaochun":
+            options["voice"] = "longxiaochun_v2"
+        profile = {
+            **profile,
+            "protocol": preset["protocol"],
+            "endpoint_path": preset["endpoint_path"],
+            "base_url": _preset_base_url(resolved["base_url"], preset["protocol"]),
+            "provider_options": options,
+        }
+        profile["route_revision"] = universal_profile_revision(profile)
+    return validate_universal_profile(profile)
+
+
 @dataclass
 class UniversalProfileStore:
     state_dir: Path | None = None
@@ -956,8 +1006,7 @@ class UniversalProfileStore:
             document.get("profiles"), list
         ):
             raise ValueError("universal profile store schema is invalid")
-        for profile in document["profiles"]:
-            validate_universal_profile(profile)
+        document["profiles"] = [_upgrade_multimodal_profile(profile) for profile in document["profiles"]]
         return document
 
     def list_profiles(self) -> list[dict[str, Any]]:

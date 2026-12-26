@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.error
@@ -39,6 +40,68 @@ from .secrets import SecretStore, resolve_secret_ref
 from .universal_catalog import UNIVERSAL_CAPABILITIES, UniversalProfileStore
 
 CAPABILITY_RESULT_SCHEMA_V2 = "model_provider_gateway.capability_execution_result.v2"
+_DASHSCOPE_RESULT_HOST = re.compile(r"dashscope-result(?:-[a-z0-9-]+)?\.oss-[a-z0-9-]+\.aliyuncs\.com")
+_MAX_GENERATED_IMAGE_BYTES = 32 * 1024 * 1024
+
+
+class MissingCosyVoiceDependency(RuntimeError):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _cosyvoice_audio(url: str, secret: str, model: str, voice: str, fmt: str, text: str, timeout: int) -> bytes:
+    try:
+        from websockets.sync.client import connect
+    except ImportError:
+        raise MissingCosyVoiceDependency from None
+
+    task_id = uuid.uuid4().hex
+    deadline = time.monotonic() + timeout
+    audio = bytearray()
+    with connect(
+        url, additional_headers={"Authorization": f"Bearer {secret}"},
+        proxy=None, open_timeout=timeout, close_timeout=1,
+    ) as socket:
+        def send(action: str, payload: dict[str, Any]) -> None:
+            socket.send(json.dumps({
+                "header": {"action": action, "task_id": task_id, "streaming": "duplex"},
+                "payload": payload,
+            }, ensure_ascii=False))
+
+        send("run-task", {
+            "task_group": "audio", "task": "tts", "function": "SpeechSynthesizer", "model": model,
+            "parameters": {"text_type": "PlainText", "voice": voice, "format": fmt, "sample_rate": 24000},
+            "input": {},
+        })
+        started = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CosyVoice task timed out")
+            frame = socket.recv(timeout=remaining)
+            if isinstance(frame, bytes):
+                if not started:
+                    raise ValueError("CosyVoice returned audio before task start")
+                audio.extend(frame)
+                continue
+            header = json.loads(frame)["header"]
+            if header.get("task_id") != task_id:
+                raise ValueError("CosyVoice returned a mismatched task")
+            event = header["event"]
+            if event == "task-failed":
+                raise ValueError("CosyVoice synthesis failed")
+            if event == "task-started" and not started:
+                started = True
+                send("continue-task", {"input": {"text": text}})
+                send("finish-task", {"input": {}})
+            elif event == "task-finished":
+                if not audio:
+                    raise ValueError("CosyVoice returned no audio")
+                return bytes(audio)
 
 
 def _schema(name: str) -> dict[str, Any]:
@@ -132,7 +195,13 @@ def _extract_responses_text(payload: dict[str, Any]) -> str:
 
 
 def _normalize_error(exc: Exception) -> tuple[str, bool, str]:
-    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(exc, MissingCosyVoiceDependency):
+        return "dependency_missing", False, "install model-provider-gateway[cosyvoice] for CosyVoice TTS"
+    status = (
+        getattr(exc, "code", None)
+        or getattr(exc, "status_code", None)
+        or getattr(getattr(exc, "response", None), "status_code", None)
+    )
     name = exc.__class__.__name__.lower()
     if "timeout" in name or status == 408:
         return "timeout", True, "provider request timed out"
@@ -176,18 +245,23 @@ class MultimodalHttpTransport:
     """Zero-retry, direct-protocol HTTP transport for all 7 capabilities."""
 
     _base_url_override: str | None = None
+    _websocket_url_override: str | None = None
     _synthetic_key: str | None = field(default=None, repr=False)
     mode: str = "provider"
     poll_interval_seconds: float = 1.0
     max_poll_attempts: int = 120
 
     @classmethod
-    def loopback_stub(cls, base_url: str) -> MultimodalHttpTransport:
-        parsed = urlparse(base_url)
-        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
-            raise ValueError("loopback stub requires a loopback HTTP endpoint")
+    def loopback_stub(cls, base_url: str, *, websocket_url: str | None = None) -> MultimodalHttpTransport:
+        for address in (base_url, websocket_url):
+            if address is None:
+                continue
+            parsed = urlparse(address)
+            if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
+                raise ValueError("loopback stub requires a loopback HTTP endpoint")
         return cls(
             _base_url_override=f"{base_url.rstrip('/')}/v1",
+            _websocket_url_override=websocket_url,
             _synthetic_key="synthetic-loopback-only",
             mode="loopback_stub",
             poll_interval_seconds=0.01,
@@ -199,8 +273,8 @@ class MultimodalHttpTransport:
         path = str(path_override if path_override is not None else profile["endpoint_path"])
         if not path.startswith("/"):
             path = f"/{path}"
-        if self._base_url_override and base.endswith("/v1") and path.startswith("/v1/"):
-            path = path[3:]
+        if self._base_url_override and path.startswith(("/v1/", "/api/", "/api-ws/")):
+            base = base.removesuffix("/v1")
         return f"{base}{path}"
 
     def _headers(self, profile: dict[str, Any], secret: str, content_type: str | None) -> dict[str, str]:
@@ -234,6 +308,130 @@ class MultimodalHttpTransport:
             resp_ct = str(response.headers.get("Content-Type") or "")
             return resp_bytes, resp_ct
 
+    def _native_json(self, url: str, body: dict[str, Any], secret: str, timeout: int) -> dict[str, Any]:
+        request = urllib.request.Request(
+            url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+            payload = json.load(response)
+        if not isinstance(payload, dict) or payload.get("error") or payload.get("code"):
+            raise ValueError("native provider rejected the request")
+        return payload
+
+    def _dashscope_image_bytes(self, image_url: str, timeout: int) -> bytes:
+        parsed = urlparse(image_url)
+        if self.mode == "loopback_stub":
+            mock = urlparse(self._base_url_override or "")
+            allowed = parsed.scheme == mock.scheme and parsed.netloc == mock.netloc
+        else:
+            allowed = parsed.scheme == "https" and _DASHSCOPE_RESULT_HOST.fullmatch(parsed.netloc)
+        if not allowed:
+            raise ValueError("DashScope returned an unreviewed image destination")
+        with urllib.request.build_opener(_NoRedirect()).open(image_url, timeout=timeout) as response:
+            image = response.read(_MAX_GENERATED_IMAGE_BYTES + 1)
+        if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > _MAX_GENERATED_IMAGE_BYTES:
+            raise ValueError("DashScope returned an invalid or oversized PNG")
+        return image
+
+    def _execute_native(
+        self, profile: dict[str, Any], url: str, secret: str, instruction: str, artifacts: list[Path],
+        output_dir: Path, request_id: str,
+    ) -> dict[str, Any]:
+        protocol = profile["protocol"]
+        model = profile["model"]
+        timeout = profile["timeout_seconds"]
+        options = profile["provider_options"]
+        payload: dict[str, Any] = {}
+        metadata: dict[str, Any] = {}
+        output_text = None
+        output_artifacts = []
+        if protocol == "dashscope_asr":
+            if len(artifacts) != 1:
+                raise ValueError("DashScope ASR requires exactly one audio artifact")
+            audio = artifacts[0]
+            mime = sniff_multimodal_mime(audio)
+            if not mime.startswith("audio/"):
+                raise ValueError("DashScope ASR requires an audio MIME type")
+            encoded = base64.b64encode(audio.read_bytes()).decode("ascii")
+            messages = []
+            if instruction:
+                messages.append({"role": "system", "content": instruction})
+            messages.append({"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": f"data:{mime};base64,{encoded}"}},
+            ]})
+            body = {"model": model, "messages": messages, "stream": False}
+            payload = self._native_json(url, body, secret, timeout)
+            choice = payload["choices"][0]
+            output_text = choice["message"]["content"]
+            if not isinstance(output_text, str):
+                raise ValueError("DashScope ASR returned an invalid transcript")
+            metadata["finish_reason"] = choice.get("finish_reason")
+        elif protocol == "dashscope_image":
+            content = []
+            for artifact in artifacts:
+                mime = sniff_multimodal_mime(artifact)
+                if not mime.startswith("image/"):
+                    raise ValueError("DashScope image references must be images")
+                encoded = base64.b64encode(artifact.read_bytes()).decode("ascii")
+                content.append({"image": f"data:{mime};base64,{encoded}"})
+            content.append({"text": instruction})
+            body = {
+                "model": model,
+                "input": {"messages": [{"role": "user", "content": content}]},
+                "parameters": {"n": 1, "prompt_extend": False},
+            }
+            payload = self._native_json(url, body, secret, timeout)
+            image_url = next((
+                block["image"]
+                for choice in payload.get("output", {}).get("choices", [])
+                for block in choice.get("message", {}).get("content", [])
+                if isinstance(block, dict) and isinstance(block.get("image"), str) and block["image"]
+            ), None)
+            if not image_url:
+                raise ValueError("DashScope response contained no image URL")
+            raw = self._dashscope_image_bytes(image_url, timeout)
+            out_path = output_dir / f"{request_id}.png"
+            _atomic_write_bytes(out_path, raw)
+            output_artifacts.append(_artifact_record(out_path))
+        else:
+            if artifacts:
+                raise ValueError("native TTS takes text as its instruction")
+            voice = str(options["voice"])
+            fmt = str(options["response_format"])
+            if fmt not in {"mp3", "wav"}:
+                raise ValueError("native TTS supports wav and mp3")
+            if protocol == "dashscope_cosyvoice":
+                if self._websocket_url_override:
+                    url = f"{self._websocket_url_override.rstrip('/')}{profile['endpoint_path']}"
+                scheme, _, endpoint = url.partition("://")
+                socket_scheme = "ws" if scheme == "http" else "wss"
+                raw = _cosyvoice_audio(f"{socket_scheme}://{endpoint}", secret, model, voice, fmt, instruction, timeout)
+            else:
+                body = {
+                    "model": model, "text": instruction, "stream": False, "output_format": "hex",
+                    "voice_setting": {"voice_id": voice},
+                    "audio_setting": {"format": fmt, "sample_rate": 32000},
+                }
+                payload = self._native_json(url, body, secret, timeout)
+                if payload.get("base_resp", {}).get("status_code") != 0:
+                    raise ValueError("MiniMax synthesis failed")
+                raw = bytes.fromhex(payload["data"]["audio"])
+            if not raw or (fmt == "wav" and not (raw.startswith(b"RIFF") and raw[8:12] == b"WAVE")):
+                raise ValueError("native TTS returned invalid audio")
+            out_path = output_dir / f"{request_id}.{fmt}"
+            _atomic_write_bytes(out_path, raw)
+            output_artifacts.append(_artifact_record(out_path))
+            metadata = {"voice": voice, "response_format": fmt}
+        return {
+            "output_text": output_text,
+            "output_artifacts": output_artifacts,
+            "usage": _usage_from_payload(payload),
+            "estimated_cost_usd": None,
+            "metadata": metadata,
+        }
+
     def execute(
         self,
         *,
@@ -251,6 +449,11 @@ class MultimodalHttpTransport:
         options = dict(profile.get("provider_options") or {})
         active_secret = self._synthetic_key if self._base_url_override else secret
         url = self._build_url(profile)
+
+        if protocol in {"dashscope_asr", "dashscope_cosyvoice", "dashscope_image", "minimax_tts"}:
+            return self._execute_native(
+                profile, url, active_secret or "", instruction, artifacts, output_dir, request_id,
+            )
 
         if protocol == "chat_completions":
             if capability in {"vision", "ocr"} and artifacts:

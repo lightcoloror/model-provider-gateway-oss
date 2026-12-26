@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import struct
 import threading
@@ -50,6 +51,9 @@ class _Handler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:
+        if self.path == "/mock-dashscope-result.png" and not self.headers.get("Authorization"):
+            self._bytes(200, base64.b64decode(_MOCK_PNG_B64), "image/png")
+            return
         if self.path == "/health":
             self._json(200, {"ok": True, "status": "ready"})
             return
@@ -125,6 +129,20 @@ class _Handler(BaseHTTPRequestHandler):
         if server_delay:
             time.sleep(server_delay)
         if self.path == "/v1/chat/completions":
+            if body.get("model") == "qwen3-asr-flash":
+                message = (body.get("messages") or [{}])[-1]
+                parts = message.get("content") or []
+                item = parts[0] if isinstance(parts, list) and len(parts) == 1 else {}
+                audio_url = (item.get("input_audio") or {}).get("data", "")
+                if (
+                    message.get("role") != "user" or item.get("type") != "input_audio"
+                    or not audio_url.startswith("data:audio/") or body.get("stream") is not False
+                ):
+                    self._json(400, {"error": {"type": "invalid_input_audio"}})
+                    return
+                self._json(200, {"choices": [{"message": {"content": "mock native transcript"},
+                                              "finish_reason": "stop"}]})
+                return
             messages = body.get("messages") or []
             user_content = messages[0].get("content") if messages else ""
             is_vision = isinstance(user_content, list) and any(
@@ -261,6 +279,29 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/audio/speech":
             self._bytes(200, _minimal_wav_bytes(), "audio/wav")
             return
+        if self.path == "/v1/t2a_v2":
+            if (
+                body.get("model") != "speech-02-hd" or not body.get("text")
+                or body.get("stream") is not False or body.get("output_format") != "hex"
+                or (body.get("voice_setting") or {}).get("voice_id") != "male-qn-qingse"
+                or (body.get("audio_setting") or {}).get("format") != "wav"
+            ):
+                self._json(400, {"error": {"type": "invalid_minimax_speech_request"}})
+                return
+            self._json(200, {"base_resp": {"status_code": 0}, "data": {"audio": _minimal_wav_bytes().hex()}})
+            return
+        if self.path == "/api/v1/services/aigc/multimodal-generation/generation":
+            messages = (body.get("input") or {}).get("messages") or [{}]
+            parts = messages[0].get("content") or [{}]
+            if not parts[-1].get("text") or (body.get("parameters") or {}).get("n") != 1:
+                self._json(400, {"code": "InvalidParameter"})
+                return
+            image = f"http://127.0.0.1:{self.server.server_port}/mock-dashscope-result.png"
+            self._json(200, {"output": {"choices": [
+                {"message": {"content": [{"text": "mock description"}]}},
+                {"message": {"content": [{"image": image}]}},
+            ]}})
+            return
         if self.path == "/v1/embeddings":
             self._json(
                 200,
@@ -309,6 +350,47 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         with suppress(BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             self.wfile.write(payload)
+
+
+@contextmanager
+def mock_cosyvoice_server(*, fail_task: bool = False) -> Iterator[str]:
+    from websockets.sync.server import serve
+
+    def handle(socket: Any) -> None:
+        assert socket.request.path == "/api-ws/v1/inference"
+        assert socket.request.headers["Authorization"] == "Bearer synthetic-loopback-only"
+        start = json.loads(socket.recv(timeout=2))
+        task_id = start["header"]["task_id"]
+        assert start["header"]["action"] == "run-task"
+        assert start["payload"]["model"] == "cosyvoice-v2"
+        assert start["payload"]["parameters"]["voice"] == "longxiaochun_v2"
+
+        def event(name: str) -> None:
+            socket.send(json.dumps({"header": {"task_id": task_id, "event": name}}))
+
+        if fail_task:
+            event("task-failed")
+            return
+        event("task-started")
+        text = json.loads(socket.recv(timeout=2))
+        finish = json.loads(socket.recv(timeout=2))
+        assert text["header"] == {"task_id": task_id, "action": "continue-task", "streaming": "duplex"}
+        assert text["payload"]["input"]["text"]
+        assert finish["header"] == {"task_id": task_id, "action": "finish-task", "streaming": "duplex"}
+        wav = _minimal_wav_bytes()
+        socket.send(wav[:20])
+        event("result-generated")
+        socket.send(wav[20:])
+        event("task-finished")
+
+    with serve(handle, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.socket.getsockname()[1]}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
 
 
 @contextmanager

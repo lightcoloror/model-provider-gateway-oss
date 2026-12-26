@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
 from model_provider_gateway.capability_router import EXIT_AWAITING_HOST_AGENT, CapabilityRoutingStore
-from model_provider_gateway.mock_server import _minimal_wav_bytes, mock_server
+from model_provider_gateway.mock_server import _minimal_wav_bytes, mock_cosyvoice_server, mock_server
 from model_provider_gateway.multimodal_execution import (
     MultimodalHttpTransport,
+    _cosyvoice_audio,
+    _normalize_error,
     execute_capability_via_router,
 )
 from model_provider_gateway.universal_catalog import (
@@ -43,10 +47,15 @@ class MemorySecrets:
         ("ocr", "mistral", "mistral-ocr-4-0", "image"),
         ("asr", "siliconflow", "siliconflow-sensevoice-small", "audio"),
         ("asr", "assemblyai", "assemblyai-universal-2", "audio"),
+        ("asr", "dashscope", "dashscope-qwen3-asr-flash", "audio"),
         ("tts", "openai", "openai-gpt-4o-mini-tts", "text"),
+        ("tts", "dashscope", "dashscope-cosyvoice-v2", "instruction"),
+        ("tts", "minimax", "minimax-speech-02-hd", "instruction"),
         ("embedding", "siliconflow", "siliconflow-bge-m3", "text"),
         ("image_gen", "openai", "openai-gpt-image-1", "text"),
         ("image_gen", "gemini", "gemini-nano-banana-3", "text"),
+        ("image_gen", "dashscope", "dashscope-qwen-image-2-0-pro", "image"),
+        ("image_gen", "dashscope", "dashscope-qwen-image-2-1-turbo", "instruction"),
     ],
 )
 def test_all_seven_capabilities_execute_against_loopback(
@@ -79,12 +88,13 @@ def test_all_seven_capabilities_execute_against_loopback(
         p = tmp_path / "in.wav"
         p.write_bytes(_minimal_wav_bytes())
         artifacts.append(p)
-    else:
+    elif kind == "text":
         p = tmp_path / "in.txt"
         p.write_text("synthetic content", encoding="utf-8")
         artifacts.append(p)
 
-    with mock_server() as base_url:
+    websocket = mock_cosyvoice_server() if preset_id == "dashscope-cosyvoice-v2" else nullcontext()
+    with mock_server() as base_url, websocket as websocket_url:
         res = execute_capability_via_router(
             capability=capability,
             consumer_id="content_studio",
@@ -98,7 +108,7 @@ def test_all_seven_capabilities_execute_against_loopback(
             privacy_tier="synthetic",
             authorized=True,
             max_cost_usd=0.2,
-            transport=MultimodalHttpTransport.loopback_stub(base_url),
+            transport=MultimodalHttpTransport.loopback_stub(base_url, websocket_url=websocket_url),
         )
     assert res["ok"] is True
     assert res["status"] == "completed"
@@ -109,6 +119,8 @@ def test_all_seven_capabilities_execute_against_loopback(
 
     if capability in {"text", "vision", "ocr", "asr"}:
         assert res["output_text"]
+        if preset_id == "dashscope-qwen3-asr-flash":
+            assert res["output_text"] == "mock native transcript"
     elif capability == "tts":
         assert res["output_artifacts"][0]["mime_type"] == "audio/wav"
         assert Path(res["output_artifacts"][0]["path"]).is_file()
@@ -120,6 +132,33 @@ def test_all_seven_capabilities_execute_against_loopback(
     elif capability == "image_gen":
         assert res["output_artifacts"][0]["mime_type"] == "image/png"
         assert Path(res["output_artifacts"][0]["path"]).is_file()
+        if provider_id == "dashscope":
+            assert Path(res["output_artifacts"][0]["path"]).read_bytes() == PNG_1X1
+
+
+def test_cosyvoice_rejects_failed_task() -> None:
+    with mock_cosyvoice_server(fail_task=True) as url, pytest.raises(ValueError, match="synthesis failed"):
+        _cosyvoice_audio(
+            url.replace("http:", "ws:", 1) + "/api-ws/v1/inference",
+            "synthetic-loopback-only", "cosyvoice-v2", "longxiaochun_v2", "wav", "test", 3,
+        )
+
+
+def test_cosyvoice_dependency_failure_is_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", None)
+    with pytest.raises(RuntimeError) as error:
+        _cosyvoice_audio("ws://127.0.0.1:1", "synthetic", "cosyvoice-v2", "voice", "wav", "test", 1)
+    assert _normalize_error(error.value)[0] == "dependency_missing"
+
+
+@pytest.mark.parametrize("url", [
+    "https://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com.example.org/image.png",
+    "https://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com@127.0.0.1/image.png",
+    "http://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com/image.png",
+])
+def test_dashscope_image_rejects_unreviewed_downloads(url: str) -> None:
+    with pytest.raises(ValueError, match="unreviewed image destination"):
+        MultimodalHttpTransport()._dashscope_image_bytes(url, 1)
 
 
 def test_authorization_cost_replay_and_error_guards(tmp_path: Path) -> None:

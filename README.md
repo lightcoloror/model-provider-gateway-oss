@@ -74,6 +74,8 @@ See [the unchanged build wrapper source and operator prerequisites](docs/build-w
 
 ## Universal 7-capability routing (host-agent-first + incremental v2)
 
+See [native DashScope and MiniMax multimodal protocols](docs/native-multimodal-protocols.md) for provider-specific presets and the CosyVoice installation extra.
+
 Additive v2 modules (`universal_catalog.py`, `capability_router.py`,
 `host_handoff.py`, `multimodal_execution.py`) and `/api/v2/*` console endpoints
 preserve all existing v1 contracts while adding:

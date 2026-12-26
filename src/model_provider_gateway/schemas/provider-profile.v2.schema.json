@@ -44,7 +44,11 @@
         "ocr",
         "embeddings",
         "image_generations",
-        "gemini_image"
+        "gemini_image",
+        "dashscope_asr",
+        "dashscope_cosyvoice",
+        "dashscope_image",
+        "minimax_tts"
       ]
     },
     "base_url": {"type": "string", "pattern": "^https://"},

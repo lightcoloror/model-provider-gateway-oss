@@ -15,8 +15,42 @@ from model_provider_gateway.universal_catalog import (
     universal_catalog_list,
     universal_catalog_show,
     universal_onboarding_catalog,
+    universal_profile_revision,
     validate_universal_profile,
 )
+
+
+@pytest.mark.parametrize(("preset", "legacy_protocol", "legacy_path", "protocol", "url"), [
+    ("dashscope-qwen3-asr-flash", "audio_transcriptions", "/audio/transcriptions", "dashscope_asr",
+     "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"),
+    ("dashscope-cosyvoice-v2", "audio_speech", "/audio/speech", "dashscope_cosyvoice",
+     "https://dashscope.aliyuncs.com/api-ws/v1/inference"),
+    ("dashscope-qwen-image-2-0-pro", "image_generations", "/images/generations", "dashscope_image",
+     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"),
+    ("minimax-speech-02-hd", "audio_speech", "/audio/speech", "minimax_tts",
+     "https://api.minimaxi.com/v1/t2a_v2"),
+])
+def test_native_preset_routes_and_legacy_store_upgrade(
+    tmp_path: Path, preset: str, legacy_protocol: str, legacy_path: str, protocol: str, url: str,
+) -> None:
+    profile = build_universal_profile(preset, "env:SYNTHETIC_PROVIDER_KEY", max_calls=7)
+    assert profile["protocol"] == protocol
+    assert profile["base_url"] + profile["endpoint_path"] == url
+    legacy = {
+        **profile, "protocol": legacy_protocol, "endpoint_path": legacy_path,
+        "provider_options": dict(profile["provider_options"]),
+    }
+    if protocol in {"dashscope_cosyvoice", "dashscope_image"}:
+        legacy["base_url"] += "/compatible-mode/v1"
+    if protocol == "dashscope_cosyvoice":
+        legacy["provider_options"]["voice"] = "longxiaochun"
+    legacy["route_revision"] = universal_profile_revision(legacy)
+    store = UniversalProfileStore(tmp_path)
+    store.path.write_text(json.dumps({
+        "schema": "model_provider_gateway.universal_profile_store.v2", "profiles": [legacy],
+    }), encoding="utf-8")
+    assert store.get_profile(preset) == profile
+    assert json.loads(store.path.read_text(encoding="utf-8"))["profiles"] == [legacy]
 
 
 class MemorySecrets:
