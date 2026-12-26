@@ -18,7 +18,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -194,16 +195,57 @@ def _extract_responses_text(payload: dict[str, Any]) -> str:
     return ""
 
 
+class _ImageStageError(RuntimeError):
+    def __init__(self, stage: str, metadata: dict[str, Any], cause: Exception):
+        self.metadata = {**metadata, "failed_stage": stage}
+        kind, retryable, message = _normalize_error(cause)
+        if stage == "validation" and isinstance(cause, ValueError):
+            kind, retryable, message = "invalid_image", False, "invalid or oversized PNG"
+        self.normalized = kind, retryable, f"DashScope {stage}: {message}"
+        super().__init__(self.normalized[2])
+
+
+def _http_status(obj: Any) -> int | None:
+    for value in (
+        getattr(obj, "status", None),
+        getattr(obj, "code", None),
+        getattr(obj, "status_code", None),
+        getattr(getattr(obj, "response", None), "status_code", None),
+    ):
+        if isinstance(value, int) and 100 <= value <= 599:
+            return int(value)
+    return None
+
+
+@contextmanager
+def _image_stage(metadata: dict[str, Any], stage: str) -> Iterator[dict[str, Any]]:
+    metrics: dict[str, Any] = {}
+    metadata.setdefault("image_stages", {})[stage] = metrics
+    started = time.perf_counter()
+    try:
+        yield metrics
+    except Exception as exc:
+        status = _http_status(exc)
+        if status is not None:
+            metrics["http_status"] = status
+        raise _ImageStageError(stage, metadata, exc) from None
+    finally:
+        metrics["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
+
+
 def _normalize_error(exc: Exception) -> tuple[str, bool, str]:
+    if isinstance(exc, _ImageStageError):
+        return exc.normalized
     if isinstance(exc, MissingCosyVoiceDependency):
         return "dependency_missing", False, "install model-provider-gateway[cosyvoice] for CosyVoice TTS"
-    status = (
-        getattr(exc, "code", None)
-        or getattr(exc, "status_code", None)
-        or getattr(getattr(exc, "response", None), "status_code", None)
-    )
-    name = exc.__class__.__name__.lower()
-    if "timeout" in name or status == 408:
+    status = _http_status(exc)
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if (
+        isinstance(reason, TimeoutError)
+        or "timeout" in type(reason).__name__.lower()
+        or (isinstance(reason, str) and reason.strip().lower() in {"timeout", "timed out", "connection timed out"})
+        or status == 408
+    ):
         return "timeout", True, "provider request timed out"
     if status == 429:
         return "rate_limited", True, "provider rate limit"
@@ -308,32 +350,42 @@ class MultimodalHttpTransport:
             resp_ct = str(response.headers.get("Content-Type") or "")
             return resp_bytes, resp_ct
 
-    def _native_json(self, url: str, body: dict[str, Any], secret: str, timeout: int) -> dict[str, Any]:
+    def _native_json(
+        self, url: str, body: dict[str, Any], secret: str, timeout: int, *, metrics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         request = urllib.request.Request(
             url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
             method="POST",
         )
         with urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+            if metrics is not None:
+                metrics["http_status"] = _http_status(response)
             payload = json.load(response)
         if not isinstance(payload, dict) or payload.get("error") or payload.get("code"):
             raise ValueError("native provider rejected the request")
         return payload
 
-    def _dashscope_image_bytes(self, image_url: str, timeout: int) -> bytes:
-        parsed = urlparse(image_url)
-        if self.mode == "loopback_stub":
-            mock = urlparse(self._base_url_override or "")
-            allowed = parsed.scheme == mock.scheme and parsed.netloc == mock.netloc
-        else:
-            allowed = parsed.scheme == "https" and _DASHSCOPE_RESULT_HOST.fullmatch(parsed.netloc)
-        if not allowed:
-            raise ValueError("DashScope returned an unreviewed image destination")
-        with urllib.request.build_opener(_NoRedirect()).open(image_url, timeout=timeout) as response:
-            image = response.read(_MAX_GENERATED_IMAGE_BYTES + 1)
-        if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > _MAX_GENERATED_IMAGE_BYTES:
-            raise ValueError("DashScope returned an invalid or oversized PNG")
-        return image
+    def _dashscope_image_bytes(
+        self, image_url: str, timeout: int, *, metadata: dict[str, Any] | None = None,
+    ) -> bytes:
+        with (_image_stage(metadata, "oss_download") if metadata is not None else nullcontext()) as metrics:
+            parsed = urlparse(image_url)
+            if self.mode == "loopback_stub":
+                mock = urlparse(self._base_url_override or "")
+                allowed = parsed.scheme == mock.scheme and parsed.netloc == mock.netloc
+            else:
+                allowed = parsed.scheme == "https" and _DASHSCOPE_RESULT_HOST.fullmatch(parsed.netloc)
+            if not allowed:
+                raise ValueError("DashScope returned an unreviewed image destination")
+            with urllib.request.build_opener(_NoRedirect()).open(image_url, timeout=timeout) as response:
+                if metrics is not None:
+                    metrics["http_status"] = _http_status(response)
+                raw = response.read(_MAX_GENERATED_IMAGE_BYTES + 1)
+        with (_image_stage(metadata, "validation") if metadata is not None else nullcontext()):
+            if not raw.startswith(b"\x89PNG\r\n\x1a\n") or len(raw) > _MAX_GENERATED_IMAGE_BYTES:
+                raise ValueError("DashScope returned an invalid or oversized PNG")
+        return raw
 
     def _execute_native(
         self, profile: dict[str, Any], url: str, secret: str, instruction: str, artifacts: list[Path],
@@ -369,29 +421,31 @@ class MultimodalHttpTransport:
                 raise ValueError("DashScope ASR returned an invalid transcript")
             metadata["finish_reason"] = choice.get("finish_reason")
         elif protocol == "dashscope_image":
-            content = []
-            for artifact in artifacts:
-                mime = sniff_multimodal_mime(artifact)
-                if not mime.startswith("image/"):
-                    raise ValueError("DashScope image references must be images")
-                encoded = base64.b64encode(artifact.read_bytes()).decode("ascii")
-                content.append({"image": f"data:{mime};base64,{encoded}"})
-            content.append({"text": instruction})
-            body = {
-                "model": model,
-                "input": {"messages": [{"role": "user", "content": content}]},
-                "parameters": {"n": 1, "prompt_extend": False},
-            }
-            payload = self._native_json(url, body, secret, timeout)
-            image_url = next((
-                block["image"]
-                for choice in payload.get("output", {}).get("choices", [])
-                for block in choice.get("message", {}).get("content", [])
-                if isinstance(block, dict) and isinstance(block.get("image"), str) and block["image"]
-            ), None)
-            if not image_url:
-                raise ValueError("DashScope response contained no image URL")
-            raw = self._dashscope_image_bytes(image_url, timeout)
+            with _image_stage(metadata, "generation") as metrics:
+                content = []
+                for artifact in artifacts:
+                    mime = sniff_multimodal_mime(artifact)
+                    if not mime.startswith("image/"):
+                        raise ValueError("DashScope image references must be images")
+                    encoded = base64.b64encode(artifact.read_bytes()).decode("ascii")
+                    content.append({"image": f"data:{mime};base64,{encoded}"})
+                content.append({"text": instruction})
+                body = {
+                    "model": model,
+                    "input": {"messages": [{"role": "user", "content": content}]},
+                    "parameters": {"n": 1, "prompt_extend": False},
+                }
+                # Synchronous generation may take longer than the subsequent OSS GET.
+                payload = self._native_json(url, body, secret, max(60, timeout), metrics=metrics)
+                image_url = next((
+                    block["image"]
+                    for choice in payload.get("output", {}).get("choices", [])
+                    for block in choice.get("message", {}).get("content", [])
+                    if isinstance(block, dict) and isinstance(block.get("image"), str) and block["image"]
+                ), None)
+                if not image_url:
+                    raise ValueError("DashScope response contained no image URL")
+            raw = self._dashscope_image_bytes(image_url, timeout, metadata=metadata)
             out_path = output_dir / f"{request_id}.png"
             _atomic_write_bytes(out_path, raw)
             output_artifacts.append(_artifact_record(out_path))
@@ -1138,6 +1192,7 @@ def execute_capability_via_router(
             error_class=err_cls,
             error_message=message,
             retryable=retryable,
+            metadata=exc.metadata if isinstance(exc, _ImageStageError) else None,
         )
 
     finalize_execution(
