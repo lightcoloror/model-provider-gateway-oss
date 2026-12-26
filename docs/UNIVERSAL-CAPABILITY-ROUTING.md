@@ -33,7 +33,7 @@
 
 - **保存 Key 不等于授权外发**：`execute_capability_via_router` 的 `online_api` 路径必须显式传入 `authorized=True` 及正数 `max_cost_usd` 上限，并通过原子 ledger 防重与费用封顶。
 - **隐私默认本地、支持显式 opt-in 走云端**：`privacy_tier="sensitive"` 默认 fail-closed 走本地（`privacy_requires_local`）；如需显式放行至云端（`host_agent` 或 `online_api`），须传入 `allow_cloud_override=True`（CLI：`--allow-cloud-override`），且 `online_api` 仍须配合 `authorized=True` 与正数 `max_cost_usd` 上限。`--strict-local` 始终强制本地，即使同时传入 `--allow-cloud-override` 亦保持本地。
-- **无明文 CLI 密钥参数**：`router onboard` 仅从 `--api-key-env` 或 stdin 读取密钥，拒绝明文参数。
+- **无明文 CLI 密钥参数**：`router onboard` 支持交互式隐藏输入、`--api-key-env` 或 `--api-key-stdin`。
 - **零重试、零静默切换**：HTTP 调用超时/429/5xx 统一归一化并脱敏，不自动重试、不偷偷换商。
 - **原生线上协议适配**：已对齐 OpenAI Responses（`/responses`、`input_text`/`input_image`、`output_text` 与 `output[].content[].text` 回退）、Anthropic Messages（`/v1/messages`、`x-api-key` + `anthropic-version`、无 `Authorization`）以及 AssemblyAI 3 步异步转写（`/upload` → `/transcript` → 轮询，裸 `Authorization` 无 `Bearer`）。
 
@@ -43,6 +43,9 @@
 # 初始化宿主预设并查看 7 项路由状态
 model-provider-gateway router init-host antigravity
 model-provider-gateway router status
+
+# 按目录选择供应商、填写配置并将隐藏输入的 Key 存入系统 keyring
+model-provider-gateway router onboard --interactive
 
 # 仅通过环境变量读取 Key 保存供应商并自动绑定能力槽位
 model-provider-gateway router onboard dashscope --preset dashscope-qwen3-6-flash --api-key-env DASHSCOPE_API_KEY --bind-capability text --bind-capability vision

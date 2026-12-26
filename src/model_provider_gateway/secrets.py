@@ -40,12 +40,18 @@ class KeyringSecretStore:
         return keyring
 
     def get(self, name: str) -> str | None:
-        return self._module().get_password(self.service_name, name)
+        try:
+            return self._module().get_password(self.service_name, name)
+        except Exception:
+            raise ValueError("could not read from the system keyring") from None
 
     def set(self, name: str, value: str) -> None:
         if not value:
             raise ValueError("secret value must not be empty")
-        self._module().set_password(self.service_name, name, value)
+        try:
+            self._module().set_password(self.service_name, name, value)
+        except Exception:
+            raise ValueError("could not save to the system keyring") from None
 
 
 class _DataBlob(ctypes.Structure):

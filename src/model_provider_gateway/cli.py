@@ -8,7 +8,9 @@ import json
 import os
 import sys
 import tempfile
+import warnings
 from datetime import UTC, datetime
+from getpass import GetPassWarning, getpass
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +52,10 @@ from .universal_catalog import (
     UniversalProfileStore,
     build_universal_profile,
     find_universal_preset,
+    normalize_provider_field,
     provider_secret_name,
+    resolve_universal_provider_fields,
+    universal_onboarding_catalog,
 )
 from .web import serve_ui
 
@@ -66,6 +71,80 @@ def _load(path: str) -> Any:
 
 def _emit(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def _onboarding_prompt(prompt: str) -> str:
+    print(prompt, end="", file=sys.stderr, flush=True)
+    answer = sys.stdin.readline()
+    if not answer:
+        raise EOFError
+    return answer.strip()
+
+
+def _interactive_provider_fields(
+    provider_id: str | None, fields: dict[str, str]
+) -> tuple[str, dict[str, str]]:
+    providers = {
+        row["provider_id"]: row
+        for row in universal_onboarding_catalog()["providers"]
+        if row["onboarding_status"] == "ready" and row["models"]
+    }
+    if provider_id is None:
+        for name, row in providers.items():
+            print(f"  {name} — {row['label']}", file=sys.stderr)
+        while provider_id not in providers:
+            provider_id = _onboarding_prompt("Provider ID: ").lower()
+            if provider_id not in providers:
+                if not sys.stdin.isatty():
+                    raise ValueError("choose a reviewed provider ID")
+                print("Choose a provider from the list.", file=sys.stderr)
+    if provider_id not in providers:
+        raise ValueError("choose a reviewed provider ID")
+
+    provider = providers[provider_id]
+    for group in ("required_fields", "optional_fields"):
+        required = group == "required_fields"
+        for row in provider[group]:
+            field_id = row["field_id"]
+            if field_id in fields:
+                continue
+            detail = "required" if required else "optional"
+            if "default" in row:
+                detail += f", default: {row['default']}"
+            if row.get("placeholder"):
+                detail += f", example: {row['placeholder']}"
+            if row.get("help"):
+                print(row["help"], file=sys.stderr)
+            while True:
+                answer = _onboarding_prompt(f"{row['label']} ({field_id}, {detail}): ")
+                try:
+                    value = normalize_provider_field(row, answer, required=required)
+                except ValueError as exc:
+                    if not sys.stdin.isatty():
+                        raise
+                    print(exc, file=sys.stderr)
+                    continue
+                if value is not None:
+                    fields[field_id] = value
+                break
+    resolve_universal_provider_fields(provider_id, fields)
+    return provider_id, fields
+
+
+def _read_onboarding_key(*, from_stdin: bool) -> str:
+    if from_stdin:
+        if sys.stdin.isatty():
+            raise ValueError("interactive --api-key-stdin requires piped input")
+        return _onboarding_prompt("API key from stdin: ")
+    if not sys.stdin.isatty():
+        raise ValueError("use --api-key-stdin or --api-key-env when stdin is redirected")
+    try:
+        # Prevent getpass from falling back to echoed input.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            return getpass("API key (hidden, blank to reuse): ", stream=sys.stderr)
+    except GetPassWarning:
+        raise ValueError("hidden input is unavailable; use --api-key-stdin or --api-key-env") from None
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -249,7 +328,8 @@ def _parser() -> argparse.ArgumentParser:
     router_bind.add_argument("--state-dir")
 
     router_onboard = router_sub.add_parser("onboard")
-    router_onboard.add_argument("provider_id")
+    router_onboard.add_argument("provider_id", nargs="?")
+    router_onboard.add_argument("--interactive", action="store_true", help="Guide provider and credential setup")
     router_onboard.add_argument("--preset")
     router_onboard.add_argument("--profile-id")
     router_onboard.add_argument("--field", action="append", default=[], help="key=value minimal provider field")
@@ -695,22 +775,31 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _emit(doc)
             elif args.router_command == "onboard":
+                provider_id = args.provider_id
+                if not args.interactive and provider_id is None:
+                    raise ValueError("provider_id is required without --interactive")
+                if args.interactive and (args.auth_ref_override or (args.api_key_env and args.api_key_stdin)):
+                    raise ValueError("interactive setup saves to keyring; choose at most one API key input flag")
                 provider_fields: dict[str, str] = {}
                 for raw in args.field:
                     if "=" not in raw:
-                        raise ValueError(f"invalid --field entry (expected key=value): {raw}")
+                        raise ValueError("invalid --field entry (expected key=value)")
                     key, val = raw.split("=", 1)
                     provider_fields[key.strip()] = val.strip()
+                if args.interactive:
+                    provider_id, provider_fields = _interactive_provider_fields(provider_id, provider_fields)
                 api_key: str | None = None
                 if args.api_key_env:
                     api_key = os.environ.get(args.api_key_env)
                     if not api_key:
                         raise ValueError(f"environment variable is empty or unset: {args.api_key_env}")
+                elif args.interactive:
+                    api_key = _read_onboarding_key(from_stdin=args.api_key_stdin)
                 elif args.api_key_stdin:
                     api_key = sys.stdin.read().strip()
                 svc = UniversalOnboardingService(p_store, KeyringSecretStore())
                 result = svc.onboard_provider(
-                    args.provider_id,
+                    provider_id,
                     api_key=api_key,
                     preset_id=args.preset,
                     profile_id=args.profile_id,
@@ -780,6 +869,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             raise ValueError("unsupported command")
         return 0
+    except (EOFError, KeyboardInterrupt):
+        if args.command != "router" or args.router_command != "onboard" or not args.interactive:
+            raise
+        _emit({"ok": False, "status": "blocked", "error": "interactive onboarding cancelled"})
+        return 2
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         message = "execution command validation failed" if args.command == "execution" else str(exc)
         _emit({"ok": False, "status": "blocked", "error": message})

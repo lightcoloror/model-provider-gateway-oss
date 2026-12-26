@@ -721,6 +721,23 @@ def provider_secret_name(provider_id: str) -> str:
     return f"provider/{provider_id}"
 
 
+def normalize_provider_field(row: dict[str, Any], raw: Any, *, required: bool) -> str | None:
+    fid = row["field_id"]
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if isinstance(raw, str) and "default" in row:
+            return str(row["default"]).strip()
+        if required:
+            raise ValueError(f"provider fields are required: {fid}")
+        return None
+    value = str(raw).strip()
+    if fid in {"workspace_host", "resource_name", "project_id", "location", "region", "api_version"}:
+        value = value.lower()
+    pattern = row.get("pattern")
+    if pattern and not re.fullmatch(pattern, value):
+        raise ValueError(f"invalid value for provider field: {fid}")
+    return value
+
+
 def resolve_universal_provider_fields(provider_id: str, fields: dict[str, Any] | None = None) -> dict[str, Any]:
     """Validate strictly reviewed minimal fields and derive HTTPS base_url & destination."""
     provider = universal_catalog_show(provider_id)
@@ -738,23 +755,12 @@ def resolve_universal_provider_fields(provider_id: str, fields: dict[str, Any] |
     normalized: dict[str, str] = {}
     for row in all_specs:
         fid = row["field_id"]
-        raw = supplied.get(fid)
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
-            if "default" in row and fid not in supplied:
-                normalized[fid] = str(row["default"]).strip()
-            elif fid in supplied and isinstance(raw, str) and not raw.strip() and "default" in row:
-                # Explicitly empty optional field falls back to reviewed default.
-                normalized[fid] = str(row["default"]).strip()
-            elif row in provider["required_fields"]:
-                raise ValueError(f"provider fields are required: {fid}")
+        if fid not in supplied and "default" in row:
+            normalized[fid] = str(row["default"]).strip()
             continue
-        value = str(raw).strip()
-        if fid in {"workspace_host", "resource_name", "project_id", "location", "region", "api_version"}:
-            value = value.lower()
-        pattern = row.get("pattern")
-        if pattern and not re.fullmatch(pattern, value):
-            raise ValueError(f"invalid value for provider field: {fid}")
-        normalized[fid] = value
+        value = normalize_provider_field(row, supplied.get(fid), required=row in provider["required_fields"])
+        if value is not None:
+            normalized[fid] = value
 
     base_url = provider["base_url"]
     destination = provider["destination"]

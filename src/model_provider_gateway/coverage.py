@@ -276,16 +276,27 @@ _CONSUMERS: dict[str, dict[str, Any]] = {
             test_sha256="4ef7ba63a880b694048c04d2cc15d15f1ca0187ac42ebe6847e72f9de00418d5",
             tracked_files_state="modified",
             verification_status="passed",
-            verification_result="exact consent, input binding and drift rejection tested with synthetic transport; no live cloud call",
+            verification_result=(
+                "exact consent, input binding and drift rejection tested with synthetic transport; no live cloud call"
+            ),
         ),
         "interface_contract": _interface_contract(
             "direct_python", http_api=False, owner_gate="shared_consent"
         ),
         "compatibility_assessment": _compatibility_assessment(),
         "capabilities": {
-            "text": _capability("fixture_only", "explicit_route", task="translate_text", reason="cloud transport simulated; real local LM Studio is outside shared execution"),
-            **{name: _capability("not_applicable", "unavailable", reason="document parsing/OCR remains with existing local tools")
-               for name in ("vision", "embedding", "asr", "ocr", "tts")},
+            "text": _capability(
+                "fixture_only",
+                "explicit_route",
+                task="translate_text",
+                reason="cloud transport simulated; real local LM Studio is outside shared execution",
+            ),
+            **{
+                name: _capability(
+                    "not_applicable", "unavailable", reason="document parsing/OCR remains with existing local tools"
+                )
+                for name in ("vision", "embedding", "asr", "ocr", "tts")
+            },
         },
         "proposal": {
             "source_module": "model_provider_gateway.execution",

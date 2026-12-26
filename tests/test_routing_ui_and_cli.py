@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import warnings
+from io import StringIO
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
+from model_provider_gateway import cli
 from model_provider_gateway.capability_router import EXIT_AWAITING_HOST_AGENT
 from model_provider_gateway.cli import main
 from model_provider_gateway.onboarding import OnboardingService, ProfileStore
@@ -20,6 +24,87 @@ class MemorySecrets:
 
     def set(self, name: str, value: str) -> None:
         self.values[name] = value
+
+
+class TerminalInput(StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_interactive_onboard_prompts_and_stores_hidden_key(tmp_path, monkeypatch, capsys) -> None:
+    secrets = MemorySecrets()
+    monkeypatch.setattr(cli, "KeyringSecretStore", lambda: secrets)
+    monkeypatch.setattr("sys.stdin", TerminalInput("unknown\nazure-openai\nhttps://example.com\nMy-Resource\nGpt-4o\n\n"))
+
+    def read_hidden(prompt, *, stream):
+        assert "hidden" in prompt
+        return "synthetic-hidden-value"
+
+    monkeypatch.setattr(cli, "getpass", read_hidden)
+    assert main(["router", "onboard", "--interactive", "--state-dir", str(tmp_path)]) == 0
+    output = capsys.readouterr()
+    assert "Choose a provider" in output.err
+    assert "invalid value for provider field: resource_name" in output.err
+    assert "default: 2024-10-21" in output.err
+    assert "synthetic-hidden-value" not in output.out + output.err
+    result = json.loads(output.out)
+    assert result["profile"]["provider_fields"] == {
+        "resource_name": "my-resource",
+        "deployment_name": "Gpt-4o",
+        "api_version": "2024-10-21",
+    }
+    assert secrets.values == {"provider/azure-openai": "synthetic-hidden-value"}
+    assert all("synthetic-hidden-value" not in p.read_text(encoding="utf-8") for p in tmp_path.rglob("*.json"))
+
+
+@pytest.mark.parametrize(
+    "answers",
+    ["openai\nsynthetic-piped-value\n", "azure-openai\ninvalid!\nsynthetic-piped-value\n"],
+)
+def test_interactive_onboard_with_piped_input(tmp_path, monkeypatch, capsys, answers) -> None:
+    secrets = MemorySecrets()
+    monkeypatch.setattr(cli, "KeyringSecretStore", lambda: secrets)
+    stdin = StringIO(answers)
+    monkeypatch.setattr("sys.stdin", stdin)
+    code = main(["router", "onboard", "--interactive", "--api-key-stdin", "--state-dir", str(tmp_path)])
+    output = capsys.readouterr()
+    assert "synthetic-piped-value" not in output.out + output.err
+    if answers.startswith("openai"):
+        assert code == 0
+        assert secrets.values == {"provider/openai": "synthetic-piped-value"}
+    else:
+        assert code == 2
+        assert not secrets.values
+        assert stdin.readline().strip() == "synthetic-piped-value"
+
+
+def test_interactive_onboard_disallows_echo_fallback(tmp_path, monkeypatch, capsys) -> None:
+    secrets = MemorySecrets()
+    monkeypatch.setattr(cli, "KeyringSecretStore", lambda: secrets)
+    monkeypatch.setattr("sys.stdin", TerminalInput())
+
+    def unavailable(prompt, *, stream):
+        warnings.warn("echo would be enabled", cli.GetPassWarning, stacklevel=2)
+        pytest.fail("getpass must stop before reading input with echo")
+
+    monkeypatch.setattr(cli, "getpass", unavailable)
+    assert main(["router", "onboard", "openai", "--interactive", "--state-dir", str(tmp_path)]) == 2
+    assert "hidden input is unavailable" in capsys.readouterr().out
+    assert not secrets.values
+
+
+def test_interactive_onboard_redacts_keyring_error(tmp_path, monkeypatch, capsys) -> None:
+    class FailingBackend:
+        def set_password(self, service, name, value):
+            raise RuntimeError(f"write failed for {value}")
+
+    monkeypatch.setattr(cli.KeyringSecretStore, "_module", lambda self: FailingBackend())
+    monkeypatch.setattr("sys.stdin", StringIO("synthetic-backend-value\n"))
+    args = ["router", "onboard", "openai", "--interactive", "--api-key-stdin", "--state-dir", str(tmp_path)]
+    assert main(args) == 2
+    output = capsys.readouterr()
+    assert "could not save to the system keyring" in output.out
+    assert "synthetic-backend-value" not in output.out + output.err
 
 
 def test_v2_routing_ui_endpoints_and_key_reuse(tmp_path: Path) -> None:
