@@ -32,7 +32,11 @@
 ## 安全与隐私红线
 
 - **保存 Key 不等于授权外发**：`execute_capability_via_router` 的 `online_api` 路径必须显式传入 `authorized=True` 及正数 `max_cost_usd` 上限，并通过原子 ledger 防重与费用封顶。
-- **隐私默认本地、支持显式 opt-in 走云端**：`privacy_tier="sensitive"` 默认 fail-closed 走本地（`privacy_requires_local`）；如需显式放行至云端（`host_agent` 或 `online_api`），须传入 `allow_cloud_override=True`（CLI：`--allow-cloud-override`），且 `online_api` 仍须配合 `authorized=True` 与正数 `max_cost_usd` 上限。`--strict-local` 始终强制本地，即使同时传入 `--allow-cloud-override` 亦保持本地。
+- **敏感和生物识别数据优先本地**。`privacy_tier="sensitive"` 或 `biometric_data=True`（CLI 的 `--biometric-data`）适用同一策略。
+  1. 默认只允许 `local`，请求云端模式时返回 `privacy_requires_local`。`strict_local=True` 优先于所有云端放行参数。
+  2. 显式设 `allow_cloud_override=True` 后，保留已选的本地模式。宿主可用且支持该能力时优先返回 `host_agent`（RC=11），即使槽位已绑定在线供应商。
+  3. 宿主不可用、不支持该能力，或显式设 `override_mode="online_api"` 时，在线路由仍要求 `authorized=True`、显式提供有限的正数 `max_cost_usd`，并完成供应商和凭据配置。显式指定宿主而宿主无法承担时，返回阻断。
+- 敏感路由决定始终包含 `local_first_recommended: true` 和 `privacy_advisory`。执行回执在 `metadata` 中保留这两项。
 - **无明文 CLI 密钥参数**：`router onboard` 支持交互式隐藏输入、`--api-key-env` 或 `--api-key-stdin`。
 - **零重试、零静默切换**：HTTP 调用超时/429/5xx 统一归一化并脱敏，不自动重试、不偷偷换商。
 - **原生线上协议适配**：已对齐 OpenAI Responses（`/responses`、`input_text`/`input_image`、`output_text` 与 `output[].content[].text` 回退）、Anthropic Messages（`/v1/messages`、`x-api-key` + `anthropic-version`、无 `Authorization`）以及 AssemblyAI 3 步异步转写（`/upload` → `/transcript` → 轮询，裸 `Authorization` 无 `Bearer`）。
@@ -60,6 +64,7 @@ model-provider-gateway router bind asr --mode online_api --provider siliconflow
 model-provider-gateway router resolve ocr --privacy-tier public
 model-provider-gateway router resolve ocr --privacy-tier sensitive
 model-provider-gateway router resolve ocr --privacy-tier sensitive --allow-cloud-override
+model-provider-gateway router resolve asr --biometric-data --allow-cloud-override --authorized --max-cost-usd 0.25
 
 # 离线回环/宿主交接自检
 model-provider-gateway router mock-smoke --capability asr --mode online_api

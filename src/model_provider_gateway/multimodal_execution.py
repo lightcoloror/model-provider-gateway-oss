@@ -952,6 +952,7 @@ def execute_capability_via_router(
     secret_store: SecretStore | None = None,
     data_type: str = "public_input",
     privacy_tier: str = "public",
+    biometric_data: bool = False,
     host_agent_available: bool = True,
     strict_local: bool = False,
     allow_cloud_override: bool = False,
@@ -986,15 +987,25 @@ def execute_capability_via_router(
         profile_store=p_store,
         secret_store=s_store,
         privacy_tier=privacy_tier,
+        biometric_data=biometric_data,
         host_agent_available=host_agent_available,
         strict_local=strict_local,
         allow_cloud_override=allow_cloud_override,
         override_mode=override_mode,
+        authorized=authorized,
+        max_cost_usd=max_cost_usd,
     )
     target = decision.get("dispatch_target")
 
+    def build_result(*, metadata: dict[str, Any] | None = None, **fields: Any) -> dict[str, Any]:
+        result_metadata = dict(metadata or {})
+        if decision.get("local_first_recommended"):
+            result_metadata["local_first_recommended"] = True
+            result_metadata["privacy_advisory"] = decision["privacy_advisory"]
+        return _build_envelope(metadata=result_metadata, **fields)
+
     if decision["status"] != "ready":
-        return _build_envelope(
+        return build_result(
             ok=False,
             status=decision["status"],
             exit_code=int(decision.get("exit_code", 2)),
@@ -1019,17 +1030,17 @@ def execute_capability_via_router(
             input_artifacts=artifact_paths,
             output_dir=out_dir,
             expected_output_schema=expected_output_schema,
-            privacy_tier=privacy_tier,
-            allow_cloud_override=allow_cloud_override,
+            privacy_tier=decision["privacy_tier"],
+            allow_cloud_override=decision["cloud_override_active"],
         )
         host_meta: dict[str, Any] = {
             "handoff_id": handoff["handoff_id"],
             "packet_path": handoff["packet_path"],
             "packet_sha256": handoff["packet_sha256"],
         }
-        if allow_cloud_override and privacy_tier == "sensitive":
+        if decision["cloud_override_active"]:
             host_meta["cloud_override_used"] = True
-        return _build_envelope(
+        return build_result(
             ok=False,
             status="awaiting_host_agent",
             exit_code=EXIT_AWAITING_HOST_AGENT,
@@ -1042,7 +1053,7 @@ def execute_capability_via_router(
         )
 
     if target == "local":
-        return _build_envelope(
+        return build_result(
             ok=True,
             status="delegate_local",
             exit_code=0,
@@ -1058,7 +1069,7 @@ def execute_capability_via_router(
     profile = decision["profile"]
     limits = decision["limits"]
     if not authorized:
-        return _build_envelope(
+        return build_result(
             ok=False,
             status="blocked",
             exit_code=2,
@@ -1077,7 +1088,7 @@ def execute_capability_via_router(
 
     ceiling = float(max_cost_usd if max_cost_usd is not None else limits["max_cost_usd_per_call"])
     if ceiling <= 0:
-        return _build_envelope(
+        return build_result(
             ok=False,
             status="blocked",
             exit_code=2,
@@ -1095,7 +1106,7 @@ def execute_capability_via_router(
         )
     slot_cap = float(limits["max_cost_usd_per_call"])
     if slot_cap > 0 and ceiling > slot_cap + 1e-12:
-        return _build_envelope(
+        return build_result(
             ok=False,
             status="blocked",
             exit_code=2,
@@ -1114,7 +1125,7 @@ def execute_capability_via_router(
 
     secret = _resolve_universal_secret(profile["auth_ref"], s_store)
     if not secret:
-        return _build_envelope(
+        return build_result(
             ok=False,
             status="needs_configuration",
             exit_code=2,
@@ -1150,7 +1161,7 @@ def execute_capability_via_router(
         )
     except ReservationError as exc:
         err_cls = "request_replay" if "replay" in str(exc) else "cost_limit_exceeded"
-        return _build_envelope(
+        return build_result(
             ok=False,
             status="blocked",
             exit_code=2,
@@ -1185,9 +1196,9 @@ def execute_capability_via_router(
         actual_cost = response.get("estimated_cost_usd")
         cost_exceeded = actual_cost is not None and float(actual_cost) > ceiling
         online_meta = dict(response.get("metadata") or {})
-        if allow_cloud_override and privacy_tier == "sensitive":
+        if decision.get("cloud_override_active"):
             online_meta["cloud_override_used"] = True
-        result = _build_envelope(
+        result = build_result(
             ok=not cost_exceeded,
             status="failed" if cost_exceeded else "completed",
             exit_code=2 if cost_exceeded else 0,
@@ -1215,7 +1226,7 @@ def execute_capability_via_router(
         )
     except Exception as exc:
         err_cls, retryable, message = _normalize_error(exc)
-        result = _build_envelope(
+        result = build_result(
             ok=False,
             status="failed",
             exit_code=2,

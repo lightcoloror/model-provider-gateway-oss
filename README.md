@@ -88,11 +88,12 @@ preserve all existing v1 contracts while adding:
   cloud platforms** (Azure OpenAI, Google Vertex AI, AWS Bedrock).
 - **6 host presets**: `antigravity`, `codex`, `claude_code`, `cursor`,
   `headless_online`, and `strict_local`.
-- **Default-local privacy policy**: `privacy_tier="sensitive"` defaults to
-  `local` (`privacy_requires_local`). Pass `--allow-cloud-override` (or
-  `allow_cloud_override=True`) to explicitly opt in to cloud routing (still
-  requiring `authorized=True` and a positive `max_cost_usd` ceiling for
-  `online_api`). `--strict-local` always forces local.
+- **Default-local privacy policy**. Sensitive and biometric inputs default to
+  `local` (`privacy_requires_local`). `--allow-cloud-override` keeps the local
+  recommendation and prioritizes a supported `host_agent` (RC=11). With an
+  unavailable or unsupported host, or explicit `--override-mode online_api`,
+  online routing requires `--authorized` and a finite positive `--max-cost-usd`.
+  `--strict-local` takes precedence.
 
 Quick CLI checks:
 

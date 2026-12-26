@@ -342,10 +342,13 @@ def _parser() -> argparse.ArgumentParser:
     router_resolve = router_sub.add_parser("resolve")
     router_resolve.add_argument("capability", choices=UNIVERSAL_CAPABILITIES)
     router_resolve.add_argument("--privacy-tier", choices=PRIVACY_TIERS, default="public")
+    router_resolve.add_argument("--biometric-data", action="store_true")
     router_resolve.add_argument("--headless", action="store_true")
     router_resolve.add_argument("--strict-local", action="store_true")
     router_resolve.add_argument("--allow-cloud-override", action="store_true")
     router_resolve.add_argument("--override-mode", choices=ROUTING_MODES)
+    router_resolve.add_argument("--authorized", action="store_true")
+    router_resolve.add_argument("--max-cost-usd", type=float)
     router_resolve.add_argument("--state-dir")
 
     router_smoke = router_sub.add_parser("mock-smoke")
@@ -827,7 +830,10 @@ def main(argv: list[str] | None = None) -> int:
                     host_agent_available=not args.headless,
                     strict_local=args.strict_local,
                     allow_cloud_override=args.allow_cloud_override,
+                    biometric_data=args.biometric_data,
                     override_mode=args.override_mode,
+                    authorized=args.authorized,
+                    max_cost_usd=args.max_cost_usd,
                 )
                 _emit(result)
                 return int(result.get("exit_code", 0))

@@ -83,7 +83,13 @@
         }
       }
     },
-    "metadata": {"type": "object"},
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "local_first_recommended": {"type": "boolean"},
+        "privacy_advisory": {"type": "string", "minLength": 1}
+      }
+    },
     "redacted_audit": {
       "type": "object",
       "additionalProperties": false,

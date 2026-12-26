@@ -240,8 +240,7 @@ def test_cli_router_and_handoff_commands(tmp_path: Path, capsys) -> None:
                 "router",
                 "resolve",
                 "vision",
-                "--privacy-tier",
-                "sensitive",
+                "--biometric-data",
                 "--allow-cloud-override",
                 "--state-dir",
                 state_dir,
@@ -252,6 +251,7 @@ def test_cli_router_and_handoff_commands(tmp_path: Path, capsys) -> None:
     override_doc = json.loads(capsys.readouterr().out)
     assert override_doc["cloud_override_active"] is True
     assert override_doc["dispatch_target"] == "host_agent"
+    assert override_doc["local_first_recommended"] is True
 
     assert main(["router", "mock-smoke", "--capability", "tts", "--mode", "online_api"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "completed"

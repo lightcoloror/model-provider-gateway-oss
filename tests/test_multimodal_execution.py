@@ -319,6 +319,7 @@ def test_sensitive_online_execution_requires_override_and_authorization(tmp_path
     )
     assert blocked_default["status"] == "blocked"
     assert blocked_default["error_class"] == "privacy_requires_local"
+    assert blocked_default["metadata"]["local_first_recommended"] is True
 
     blocked_unauth = execute_capability_via_router(
         capability="text",
@@ -331,11 +332,31 @@ def test_sensitive_online_execution_requires_override_and_authorization(tmp_path
         secret_store=secrets,
         privacy_tier="sensitive",
         allow_cloud_override=True,
+        override_mode="online_api",
         authorized=False,
         max_cost_usd=0.2,
     )
     assert blocked_unauth["status"] == "blocked"
     assert blocked_unauth["error_class"] == "authorization_required"
+    assert blocked_unauth["metadata"]["local_first_recommended"] is True
+
+    host = execute_capability_via_router(
+        capability="text",
+        consumer_id="vkp",
+        task="summary",
+        instruction="hi",
+        output_dir=tmp_path / "out_host",
+        routing_store=r_store,
+        profile_store=p_store,
+        secret_store=secrets,
+        biometric_data=True,
+        allow_cloud_override=True,
+    )
+    assert host["exit_code"] == EXIT_AWAITING_HOST_AGENT
+    assert host["metadata"]["local_first_recommended"] is True
+    packet = json.loads(Path(host["metadata"]["packet_path"]).read_text(encoding="utf-8"))
+    assert packet["privacy_tier"] == "sensitive"
+    assert packet["cloud_override_approved"] is True
 
     with mock_server() as base_url:
         ok = execute_capability_via_router(
@@ -349,6 +370,7 @@ def test_sensitive_online_execution_requires_override_and_authorization(tmp_path
             secret_store=secrets,
             privacy_tier="sensitive",
             allow_cloud_override=True,
+            override_mode="online_api",
             authorized=True,
             max_cost_usd=0.2,
             transport=MultimodalHttpTransport.loopback_stub(base_url),
@@ -356,6 +378,7 @@ def test_sensitive_online_execution_requires_override_and_authorization(tmp_path
     assert ok["ok"] is True
     assert ok["status"] == "completed"
     assert ok["metadata"]["cloud_override_used"] is True
+    assert ok["metadata"]["local_first_recommended"] is True
 
 
 def test_native_protocol_edge_cases_and_async_errors(tmp_path: Path) -> None:

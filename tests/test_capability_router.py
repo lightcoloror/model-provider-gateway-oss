@@ -121,6 +121,7 @@ def test_privacy_sensitive_and_strict_local_block_cloud_modes(tmp_path: Path) ->
     assert local_res["status"] == "ready"
     assert local_res["dispatch_target"] == "local"
     assert local_res["local_adapter_id"] == "vkp-asr"
+    assert local_res["local_first_recommended"] is True
 
 
 def test_online_missing_binding_or_key_reports_needs_configuration(tmp_path: Path) -> None:
@@ -196,3 +197,58 @@ def test_sensitive_default_local_supports_explicit_allow_cloud_override(tmp_path
     assert strict_wins["status"] == "blocked"
     assert strict_wins["reason"] == "privacy_requires_local"
     assert strict_wins["cloud_override_active"] is False
+
+
+@pytest.mark.parametrize("privacy", [{"privacy_tier": "sensitive"}, {"biometric_data": True}])
+@pytest.mark.parametrize(
+    ("capability", "options", "target", "reason"),
+    [
+        ("text", {"allow_cloud_override": False}, None, "privacy_requires_local"),
+        ("text", {"strict_local": True, "override_mode": "online_api"}, None, "privacy_requires_local"),
+        ("text", {"allow_cloud_override": False, "override_mode": "local"}, "local", None),
+        ("text", {"override_mode": "local"}, "local", None),
+        ("text", {}, "host_agent", None),
+        ("text", {"authorized": False, "max_cost_usd": None}, "host_agent", None),
+        ("text", {"host_agent_available": False}, "online_api", None),
+        (
+            "text",
+            {"host_agent_available": False, "override_mode": "host_agent"},
+            None,
+            "host_agent_unavailable_in_headless_mode",
+        ),
+        ("text", {"override_mode": "online_api"}, "online_api", None),
+        ("text", {"override_mode": "online_api", "authorized": False}, None, "authorization_required"),
+        ("text", {"override_mode": "online_api", "max_cost_usd": None}, None, "invalid_cost_ceiling"),
+        ("text", {"override_mode": "online_api", "max_cost_usd": 0}, None, "invalid_cost_ceiling"),
+        ("text", {"override_mode": "online_api", "max_cost_usd": float("nan")}, None, "invalid_cost_ceiling"),
+        ("asr", {}, "online_api", None),
+        ("asr", {"override_mode": "host_agent"}, None, "host_agent_capability_unsupported"),
+        ("asr", {"authorized": False}, None, "authorization_required"),
+        ("asr", {"max_cost_usd": -1}, None, "invalid_cost_ceiling"),
+        ("tts", {}, None, "slot_provider_not_bound"),
+    ],
+)
+def test_sensitive_and_biometric_priority_matrix(
+    tmp_path: Path, privacy: dict, capability: str, options: dict, target: str | None, reason: str | None
+) -> None:
+    r_store = CapabilityRoutingStore(tmp_path)
+    p_store = UniversalProfileStore(tmp_path)
+    secrets = MemorySecrets()
+    service = UniversalOnboardingService(p_store, secrets)
+    service.onboard_provider("openai", preset_id="openai-gpt-5-6-luna", api_key="synthetic-key")
+    service.onboard_provider("siliconflow", preset_id="siliconflow-sensevoice-small", api_key="synthetic-sf")
+    r_store.bind_slot("text", mode="online_api", provider_id="openai")
+    r_store.bind_slot("asr", mode="online_api", provider_id="siliconflow")
+
+    settings = {"allow_cloud_override": True, "authorized": True, "max_cost_usd": 0.25, **options}
+    decision = resolve_capability_route(
+        capability, routing_store=r_store, profile_store=p_store, secret_store=secrets, **privacy, **settings
+    )
+    assert decision["privacy_tier"] == "sensitive"
+    assert decision["local_first_recommended"] is True
+    assert "Prefer local" in decision["privacy_advisory"]
+    assert decision["dispatch_target"] == target
+    assert decision.get("reason") == reason
+    assert decision["exit_code"] == (
+        EXIT_AWAITING_HOST_AGENT if target == "host_agent" else (2 if target is None else 0)
+    )

@@ -12,6 +12,7 @@ No silent fallback across modes, providers, or privacy tiers is ever performed.
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from copy import deepcopy
@@ -438,10 +439,13 @@ def resolve_capability_route(
     profile_store: UniversalProfileStore | None = None,
     secret_store: SecretStore | None = None,
     privacy_tier: str = "public",
+    biometric_data: bool = False,
     host_agent_available: bool = True,
     strict_local: bool = False,
     allow_cloud_override: bool = False,
     override_mode: str | None = None,
+    authorized: bool = False,
+    max_cost_usd: float | None = None,
 ) -> dict[str, Any]:
     if capability not in UNIVERSAL_CAPABILITIES:
         raise ValueError(f"unsupported capability: {capability}")
@@ -457,21 +461,34 @@ def resolve_capability_route(
 
     routing = r_store.load()
     slot = routing["slots"][capability]
+    preset_name = routing["host_agent_preset"]
     effective_mode = override_mode or slot["mode"]
+    if biometric_data:
+        privacy_tier = "sensitive"
+    sensitive = privacy_tier == "sensitive"
+    cloud_override_active = allow_cloud_override and sensitive and not strict_local
+    host_supports_capability = host_agent_available and (
+        slot["mode"] == "host_agent" or HOST_AGENT_PRESETS[preset_name]["slot_modes"][capability] == "host_agent"
+    )
+    if cloud_override_active and override_mode is None and slot["mode"] != "local":
+        effective_mode = "host_agent" if host_supports_capability else "online_api"
 
     base = {
         "schema": CAPABILITY_ROUTING_SCHEMA,
         "capability": capability,
-        "host_agent_preset": routing["host_agent_preset"],
+        "host_agent_preset": preset_name,
         "effective_mode": effective_mode,
         "privacy_tier": privacy_tier,
         "allow_cloud_override": bool(allow_cloud_override),
-        "cloud_override_active": bool(allow_cloud_override and privacy_tier == "sensitive" and not strict_local),
+        "cloud_override_active": bool(cloud_override_active),
         "routing_revision": routing["routing_revision"],
         "automatic_fallback_allowed": False,
     }
+    if sensitive:
+        base["local_first_recommended"] = True
+        base["privacy_advisory"] = "Prefer local processing for sensitive or biometric data."
 
-    if strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
+    if strict_local or (sensitive and not allow_cloud_override):
         if effective_mode == "local":
             return {
                 **base,
@@ -507,6 +524,14 @@ def resolve_capability_route(
                 "exit_code": 2,
                 "detail": "This slot is bound to host_agent, which is unavailable in headless mode.",
             }
+        if sensitive and not host_supports_capability:
+            return {
+                **base,
+                "status": "blocked",
+                "reason": "host_agent_capability_unsupported",
+                "dispatch_target": None,
+                "exit_code": 2,
+            }
         return {
             **base,
             "status": "ready",
@@ -524,6 +549,25 @@ def resolve_capability_route(
         }
 
     # online_api path
+    if sensitive:
+        if not authorized:
+            reason = "authorization_required"
+            detail = "Sensitive online routing requires authorized=True."
+        elif max_cost_usd is None or not math.isfinite(max_cost_usd) or max_cost_usd <= 0:
+            reason = "invalid_cost_ceiling"
+            detail = "Sensitive online routing requires an explicit, finite, positive max_cost_usd."
+        else:
+            reason = None
+        if reason is not None:
+            return {
+                **base,
+                "status": "blocked",
+                "reason": reason,
+                "dispatch_target": None,
+                "exit_code": 2,
+                "detail": detail,
+            }
+
     provider_id = slot.get("provider_id")
     if not provider_id:
         recommended = presets_for_capability(capability)[:6]
